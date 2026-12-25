@@ -158,7 +158,7 @@ def request_json(url, data=None, headers=None):
             # Never print URLs, authorization headers, or tokens.
             raise RuntimeError(f"HTTP {e.code} from {urlparse(url).hostname}") from None
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-            raise RuntimeError(f"Request failed for {urlparse(url).hostname}") from None
+            raise
 
 
 def scan_steam(pages=5):
