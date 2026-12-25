@@ -3,7 +3,7 @@ main = "src/worker.mjs"
 compatibility_date = "2026-12-01"
 
 [vars]
-GUILD_ID = "1401044672591302829"
+GUILD_ID = "1068472478139174965"
 
 [[d1_databases]]
 binding = "DB"
