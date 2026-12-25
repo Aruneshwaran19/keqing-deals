@@ -1,166 +1,136 @@
-# ViperHub Steam Deals
+# Keqing Deals
 
-A Discord application with configurable Steam deal alerts, Indian prices and
-no promotional links or footers. No always-on computer or paid VM is required.
+Keqing Deals announces Indian Steam discounts and Epic Games Store free-to-keep giveaways in your Discord test server. Steam and Epic can use different channels and can be paused independently.
 
-## How it works
-- Cloudflare Worker receives signed Discord slash commands over HTTPS.
-- Cloudflare D1 persists the settings and already-posted offers.
-- GitHub Actions scans up to 250 Steam game search results every 30 minutes and
-  posts eligible new deals with the bot's identity. The bot is intentionally
-  not connected to the Discord Gateway, so it may appear offline; slash
-  commands still respond.
-- The first version uses one configured Discord guild. It starts paused.
-- The default threshold is 80%, but commands change it at any time.
+Discord slash commands run on a Cloudflare Worker. Cloudflare D1 stores configuration and announcement history. A single GitHub Actions job checks the two storefronts every 30 minutes. The bot uses Discord HTTP APIs, so it can appear offline while its commands still work. The project uses no always-on process or package dependencies.
 
-## Prerequisites
-Node.js 22+, Python 3.10+, GitHub account, free Cloudflare account, and Manage Server
-permission in your Discord test server. No npm project dependencies are needed.
-Wrangler is invoked through npx and requires internet access to install.
+## Upgrade the existing bot
 
-## 1. Create a dedicated Discord application
+Run these commands from the repository root with Node.js 24 and Python 3.10 or newer. Sign in with `npx wrangler login` if Wrangler needs a Cloudflare session. Keep the existing Worker name, D1 binding and ID, and test guild ID in `wrangler.toml`.
 
-1. Go to https://discord.com/developers/applications and create a new
-   application named ViperHub Steam Deals (or your preferred test name).
-2. In General Information, copy the Application ID and Public Key.
-3. In Bot, obtain the bot token. Do not share or commit it. Optionally upload
-   your own ViperHub avatar.
-4. In Installation, enable Guild Install. Configure the bot and
-   applications.commands scopes and permissions View Channels, Send Messages,
-   Embed Links. Do not grant Administrator. Use the provided installation link
-   to invite the app only to your test server. If Installation settings are
-   unavailable, use OAuth2's URL generator with those scopes and permissions.
-5. Enable Discord Developer Mode (User Settings > Advanced), right-click your
-   test server and choose Copy Server ID.
+```sh
+npx wrangler d1 migrations list keqing-deal --remote
+npx wrangler d1 migrations apply keqing-deal --remote
+npx wrangler deploy
+node --env-file=.env scripts/register.mjs
+```
 
-## 2. Deploy the command endpoint (Cloudflare Free)
+The first migration adopts the original Steam tables. The second adds Epic settings and platform-specific announcement records. Existing Steam configuration and legacy history stay in D1. Both SQL files are safe to rerun, and Wrangler records which ones have applied. Epic starts paused. Use `migrations/` for future changes. The original `schema.sql` remains available as a legacy baseline.
 
-From the unzipped project folder in PowerShell or a terminal:
+Registration uses the existing `DISCORD_APP_ID`, `DISCORD_BOT_TOKEN`, and `GUILD_ID` from the ignored `.env` file. It replaces the application's command list in that guild, including the existing `/deals` commands. The Discord Developer Portal interactions endpoint stays at the Worker origin plus `/interactions`. The Discord app's display name can be set to **Keqing Deals** in the Developer Portal.
 
-    npx wrangler login
-    npx wrangler d1 create viperhub-deals
+After deploying and registering, commit and push the code to the default branch so GitHub uses the updated workflow.
 
-Open wrangler.toml. Replace both placeholders:
-- GUILD_ID = your test server ID
-- database_id = ID printed by the D1 creation command
+```sh
+git status --short
+git add -- .env.example .gitignore .github/workflows/deals.yml README.md migrations scripts src tests
+git diff --cached --check
+git commit -m "Add Epic Games giveaways and harden Keqing Deals scans"
+git push origin main
+```
 
-Keep the binding name DB and database name viperhub-deals.
+## Configuration
 
-    npx wrangler d1 execute viperhub-deals --remote --file=schema.sql
-    npx wrangler deploy
+The upgrade uses the existing credentials.
 
-Copy the HTTPS Worker URL printed at deployment. Add these Worker secrets:
+| Where | Names |
+|---|---|
+| Worker secrets | `DISCORD_PUBLIC_KEY`, `DISCORD_BOT_TOKEN`, `SCAN_SECRET` |
+| Worker variable and binding | `GUILD_ID`, `DB` |
+| GitHub Actions repository secrets | `WORKER_URL`, `SCAN_SECRET`, `DISCORD_BOT_TOKEN` |
+| Local command registration | `DISCORD_APP_ID`, `DISCORD_BOT_TOKEN`, `GUILD_ID` |
 
-    npx wrangler secret put DISCORD_PUBLIC_KEY
-    npx wrangler secret put DISCORD_BOT_TOKEN
-    npx wrangler secret put SCAN_SECRET
+Set `WORKER_URL` to the final HTTPS origin, such as `https://keqing-deal.example.workers.dev`. A trailing slash is allowed. The scanner adds `/internal/config` and the other internal paths. The Worker and GitHub Actions use the same existing `SCAN_SECRET`. Keep credentials in Worker secrets, GitHub secrets, or ignored local files.
 
-Enter the Discord public key and bot token when prompted, and generate a
-separate strong random scan secret, e.g. with:
+For a new installation, create a test-guild Discord application named **Keqing Deals** and install it with the `bot` and `applications.commands` scopes and the View Channel, Send Messages, and Embed Links permissions. Create the database with `npx wrangler d1 create keqing-deal` and set its ID and the test guild ID in `wrangler.toml`. Apply the migrations and deploy using the commands above, add the Worker secrets via `npx wrangler secret put <NAME>`, then save the Worker’s `/interactions` URL in the Developer Portal. Put the application ID, bot token, and test guild ID into a local `.env` based on `.env.example` before registering the commands.
 
-    node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+## Slash commands
 
-Store the scan secret safely; you will use the same value in GitHub later.
-Never paste the bot token or scan secret into chat, source files or GitHub commits.
-
-In the Discord Developer Portal's General Information, set the Interactions
-Endpoint URL to your Worker URL plus /interactions, for example:
-
-    https://viperhub-steam-deals.example.workers.dev/interactions
-
-Save changes. Discord verifies the endpoint with a signed PING. If verification
-fails, confirm the URL and public key and inspect the Worker logs in Cloudflare.
-
-## 3. Register the test-server slash commands
-
-Copy .env.example to .env (it is ignored by Git) and set DISCORD_APP_ID,
-DISCORD_BOT_TOKEN, and GUILD_ID. Then run:
-
-    node --env-file=.env scripts/register.mjs
-
-This bulk-registers commands only in your test guild. It replaces any existing
-guild commands for this application, so use a dedicated application.
-
-In Discord, type /deals and choose the desired subcommand:
+Manage Server or Administrator permission is required. The Worker checks both that permission and the configured guild. Channel options accept text and announcement channels.
 
 | Command | Purpose |
 |---|---|
-| /deals channel target:#steam-deals | Select the destination |
-| /deals discount percent:80 | Post games with at least 80% off |
-| /deals discount percent:50 | Lower the threshold immediately |
-| /deals limit count:5 | At most five new posts per scan |
-| /deals status | View settings |
-| /deals test | Send a clearly labelled mock alert |
-| /deals toggle enabled:true | Enable real automated posts |
-| /deals toggle enabled:false | Pause real posts |
+| `/deals channel target:#steam-deals` | Set the Steam channel |
+| `/deals discount percent:80` | Set Steam’s minimum discount from 1% to 100% |
+| `/deals limit count:5` | Set Steam’s maximum posts per scan from 1 to 10 |
+| `/deals toggle enabled:true` or `enabled:false` | Enable or pause Steam |
+| `/deals status` | Show Steam settings |
+| `/deals test` | Send a labelled Steam sample |
+| `/epic channel target:#epic-free-games` | Set the Epic Games channel |
+| `/epic toggle enabled:true` or `enabled:false` | Enable or pause Epic Games |
+| `/epic status` | Show Epic settings |
+| `/epic test` | Send a labelled Epic Games sample |
 
-These commands require Manage Server or Administrator. The bot needs access to
-the selected channel, including permission to send messages and embed links.
-If the test fails, first check channel-specific permissions.
+## Test both stores in Discord
 
-## 4. Test the Steam feed without posting
+1. Configure both channels with `/deals channel` and `/epic channel`. Check that the bot can view each channel, send messages, and embed links.
+2. Run `/deals test` and `/epic test`. Confirm that each sample arrives in its own channel and that `/deals status` and `/epic status` report the intended settings. Test commands work while scans are paused.
+3. In GitHub, open **Actions → Keqing Deals → Run workflow**. Leave **dry_run** checked. The job checks both public feeds against the configured filters and saved history, even while either platform is paused. It sends zero messages and makes zero announcement writes.
+4. Set `/deals limit count:1` for the first live test. If the dry run found no Steam matches, adjust `/deals discount` and check again. Enable the stores you want to test with `/deals toggle enabled:true` and `/epic toggle enabled:true`.
+5. Run the workflow with **dry_run** unchecked. Verify any new qualifying Steam deal and Epic giveaway in their respective channels. An Epic scan can finish successfully with zero posts when there is no new claimable game.
+6. Run a second live scan. Existing announcements should stay suppressed. A new eligible Steam deal may appear if the previous run hit its one-post test limit. Adjust the limit and enable or pause each platform when finished.
 
-    python scripts/scan.py --dry-run --discount 50
+The schedule runs at minutes 17 and 47 UTC. GitHub can delay scheduled jobs. Manual and scheduled jobs share a concurrency group, and each store is attempted independently. Public repositories can use free standard runners. Private repositories share their plan’s Actions allowance. Check GitHub’s billing and schedule policies for current limits.
 
-On Linux/macOS use python3 if needed. This prints current candidate offers
-without Discord tokens or Cloudflare. It is a live network test, not a mock.
-If parsing returns zero, the Steam HTML or regional response may have changed.
+## Diagnose the Worker connection
 
-## 5. Set up scheduled scans (GitHub Free)
+To check the authenticated configuration endpoint without fetching store offers, provide the existing `WORKER_URL` and `SCAN_SECRET` as environment variables and run:
 
-1. Create a new GitHub repository and upload the project, including the hidden
-   .github directory. For free standard runners without private-minute quotas,
-   use a public repository. No secret belongs in source files. A private
-   repository is also possible but has a monthly Actions allowance.
-2. Open Settings > Secrets and variables > Actions > New repository secret.
-   Create these three secrets:
-   - WORKER_URL: the Worker base HTTPS URL, without /interactions
-   - SCAN_SECRET: same secret stored in the Worker
-   - DISCORD_BOT_TOKEN: the bot token
-3. Under Actions, enable workflows if prompted. Select Steam deals, click
-   Run workflow to test a scan (you may first leave automatic alerts paused).
-4. After the sample alert and dry run succeed, enable announcements with
-   /deals toggle enabled:true and manually run the workflow again. For a first
-   live test, use /deals limit count:1 to avoid flooding your test channel.
-5. The default schedule runs at minute 17 and 47 of each hour. GitHub scheduling
-   can be delayed. The schedule is in .github/workflows/deals.yml. Public
-   scheduled workflows can be disabled after 60 days of repository inactivity;
-   re-enable them if that happens. If using a private repo, monitor the free
-   allowance and change to hourly or slower if necessary.
+```sh
+python scripts/scan.py --check-worker
+```
 
-## Local automated checks
+If you keep those values in your ignored `.env`, Node can pass them through without printing them:
 
-    node --test tests/worker.test.mjs
-    python -m unittest discover -s tests -v
+```sh
+node --env-file=.env -e "const r = require('node:child_process').spawnSync('python', ['scripts/scan.py', '--check-worker'], {stdio: 'inherit'}); process.exit(r.status ?? 1)"
+```
 
-These use synthetic fixtures and mocked D1; they do not install the app or make
-live Discord or Steam calls. The first real network tests are steps 3–5.
+Use `python3` on systems where that is the Python command. A successful check reports whether the endpoint serves legacy Steam settings or the updated configuration.
 
-## Limitations and design choices
+| Diagnostic | What to check |
+|---|---|
+| Invalid `WORKER_URL` or redirect | Compare the secret with the final Worker origin from Cloudflare. Confirm it serves the internal routes directly. |
+| Cloudflare Access login redirect or challenge | Check the Access or challenge policy for the scanner’s route. The Worker uses bearer authentication and expects a direct API response. |
+| HTTP 403 with the Worker’s JSON error | Confirm the existing scan secret is set to the same value in Worker secrets and GitHub’s repository secrets. |
+| HTTP 404 or 405 | Check where the Worker is routed, whether the updated Worker is deployed, and whether the scanner URL is the origin. |
+| HTTP 500 or 503 | Inspect the Worker’s logs for the request and confirm the `DB` binding and migration state. |
+| HTTP 200 with HTML, empty, or malformed content | Trace the response from the GitHub runner to the Worker. Inspect routing, proxy or login pages, and Worker logs. |
 
-- Steam's store search JSON/HTML endpoint is unofficial and can change. The
-  scanner samples the first five pages, not every game in the entire catalog.
-  It deliberately rejects non-INR prices rather than inventing conversions.
-- The 30-day deduplication key is app ID + discount percentage + sale price.
-  A changed price can post again. A repeat of the identical offer is suppressed
-  for 30 days, even if a new sale starts inside that window. At 30 days an
-  unchanged long-running sale may reappear.
-- Announcements are off by default. A change takes effect on the next scan;
-  a scan that is already sending a post cannot be cancelled instantly.
-- Very rarely, a post accepted by Discord followed by a failed state write can
-  cause a duplicate on a subsequent scan. We do not retry ambiguous
-  Discord network failures.
-- The project targets free tiers, but caps, pricing and policies can change.
-  Free Workers have a small CPU budget; commands are lightweight and longer
-  scanning is handled by GitHub Actions.
-- No Discord login/Gateway/presence is required. Commands are sent via HTTP.
-- For production migration, update GUILD_ID, re-deploy, and register commands in
-  the new guild. Use a separate D1 database or clear configuration explicitly
-  before enabling it; do not reuse the test channel or dedupe history.
+The scanner reports status, media type, and the response category. It omits response bodies, credentials, authorization headers, and redirect destinations from its logs.
 
-## Reference links
-- https://discord.com/developers/docs/interactions/receiving-and-responding
-- https://developers.cloudflare.com/d1/get-started/
-- https://developers.cloudflare.com/workers/configuration/secrets/
-- https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule
-- https://docs.github.com/en/billing/concepts/product-billing/github-actions
+For a public-store check that needs no secrets:
+
+```sh
+python scripts/scan.py --dry-run --discount 50
+```
+
+Add `--use-worker` to a dry run to apply the guild’s settings and read-only history. The `--discount` override applies only to that dry run. Supply the Worker origin and scan secret explicitly in the process environment when using `--use-worker`.
+
+## Automated checks
+
+```sh
+node --test tests/worker.test.mjs
+python -m unittest discover -s tests -v
+python -m py_compile scripts/scan.py
+npx wrangler d1 migrations apply keqing-deal --local
+npx wrangler deploy --dry-run --outdir .wrangler/build
+```
+
+The unit tests use in-memory SQLite and mocked HTTP and run without credentials. The Wrangler checks target a local D1 database and a local bundle.
+
+## Store and delivery behavior
+
+- Steam scans up to five pages of 50 game search results to bound API calls and job duration. It verifies the current Indian purchase price and sale expiry in Steam’s store data, skips unavailable or unverified prices, and applies the server’s configured threshold. Observed extensions stay attached to the current sale. A later dated sale can post again, including at the same price. Recent matching legacy records are associated with the first dated sale observed during rollout.
+- Epic uses the India-filtered store promotion feed. It checks active promotion dates and restricts announcements to full games in the giveaway catalog. Revealed mystery offers can post as soon as the feed has a usable product link. Original INR price and artwork appear when the feed supplies usable values. The giveaway start time distinguishes repeat giveaways for the same offer.
+- Store feeds are subject to change. Steam coverage is bounded by the page budget and availability of dated regional purchase data. A sale extension that first appears after its previously reported expiry can look like a new sale. Providers’ timestamps determine giveaway expiry, and Discord displays them in the reader’s local time zone.
+- The scanner reserves an offer in D1 before sending, and Discord also receives a message nonce. A definite Discord rejection releases the reservation. A timeout, cancellation, or ambiguous response can leave the current offer reserved to avoid a duplicate. Changes to settings take effect on the next scan or before a fetched batch sends, depending on when they arrive.
+- The current deployment uses one guild and one D1 database. A future guild should have its own configuration and history.
+
+## References
+
+- [Cloudflare Wrangler and D1 commands](https://developers.cloudflare.com/d1/cli-commands/)
+- [Discord HTTP interactions](https://docs.discord.com/developers/interactions/overview)
+- [Discord API rate limits](https://docs.discord.com/developers/topics/rate-limits)
+- [GitHub Actions schedules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+- [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)

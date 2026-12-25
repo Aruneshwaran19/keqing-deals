@@ -1,4 +1,13 @@
 import unittest
+import io
+import os
+from contextlib import redirect_stdout
+from email.message import Message
+from unittest.mock import Mock, call, patch
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+
+from scripts import scan
 from scripts.scan import parse_deals, select_deals, inr
 
 
@@ -37,6 +46,321 @@ class Tests(unittest.TestCase):
         self.assertEqual([d.app for d in select_deals(deals,80,set(),1)],["2"])
         self.assertEqual([d.app for d in select_deals(deals,80,{deals[1].key},10)],["1"])
         self.assertEqual([d.app for d in select_deals(deals,50,set(),10)],["2","1","3"])
+
+
+class Response(io.BytesIO):
+    def __init__(self, body, headers=None, status=200):
+        super().__init__(body)
+        self.headers = Message()
+        for name, value in (headers or {}).items():
+            self.headers[name] = value
+        self.status = status
+
+
+class HttpTests(unittest.TestCase):
+    def http_error(self, status, body, headers):
+        response = Response(body, headers, status)
+        return HTTPError("https://example.test/private-url", status, "request failed", response.headers, response)
+
+    @patch("scripts.scan.urllib.request.build_opener")
+    def test_json_requests_use_explicit_methods_and_headers(self, opener):
+        client = opener.return_value
+        client.open.side_effect = [
+            Response(b'{"ok":true}', {"Content-Type": "application/json; charset=utf-8"}),
+            Response(b'{"ok":true}', {"Content-Type": "application/problem+json"}),
+        ]
+        self.assertEqual(scan.request_json("https://example.test", endpoint="test"), {"ok": True})
+        scan.request_json("https://example.test", endpoint="test", data={"a": 1}, headers={"Authorization": "Bearer secret"})
+        get, post = (call.args[0] for call in client.open.call_args_list)
+        self.assertEqual((get.get_method(), get.get_header("Accept")), ("GET", "application/json"))
+        self.assertEqual((post.get_method(), post.get_header("Content-type")), ("POST", "application/json"))
+        self.assertEqual(post.get_header("Authorization"), "Bearer secret")
+        self.assertIsInstance(opener.call_args.args[0], scan.NoRedirect)
+
+    @patch("scripts.scan.urllib.request.build_opener")
+    def test_bad_response_diagnostics_exclude_body_url_and_credentials(self, opener):
+        cases = [
+            (b"", "application/json", "empty response"),
+            (b"{sensitive", "application/json", "malformed"),
+            (b'{"price":NaN}', "application/json", "malformed"),
+            (b'{"secret":"sensitive"}', "text/plain", "malformed"),
+            (b"<!doctype html><p>sensitive</p>", "text/html", "HTML response"),
+            (b"null", "application/json", "expected a JSON object"),
+            (b'<html>sensitive</html>', "application/json", "HTML response"),
+        ]
+        for body, media, expected in cases:
+            with self.subTest(body=body):
+                opener.return_value.open.return_value = Response(body, {"Content-Type": media})
+                with self.assertRaisesRegex(scan.ResponseError, expected) as error:
+                    scan.request_json(
+                        "https://example.test/private-url", endpoint="Worker /internal/config",
+                        headers={"Authorization": "Bearer sensitive"},
+                    )
+                diagnostic = str(error.exception)
+                self.assertIn(f"HTTP 200 ({media})", diagnostic)
+                self.assertNotIn("sensitive", diagnostic)
+                self.assertNotIn("private-url", diagnostic)
+
+    @patch("scripts.scan.urllib.request.build_opener")
+    def test_redirects_access_challenges_and_forbidden_json(self, opener):
+        cases = [
+            (302, b"", {"Location": "https://team.cloudflareaccess.com/cdn-cgi/access/login?token=secret"},
+             "Cloudflare Access login redirect"),
+            (302, b"", {"Location": "https://different.example/secret"}, "redirect blocked"),
+            (403, b"<html>secret</html>", {"cf-mitigated": "challenge", "Content-Type": "text/html"},
+             "Cloudflare challenge"),
+            (403, b'{"error":"forbidden"}', {"Content-Type": "application/json"}, "rejected authentication"),
+        ]
+        for status, body, headers, message in cases:
+            with self.subTest(message=message):
+                opener.return_value.open.reset_mock()
+                opener.return_value.open.side_effect = self.http_error(status, body, headers)
+                with self.assertRaisesRegex(scan.ResponseError, message) as error:
+                    scan.request_json("https://example.test/private-url", endpoint="Worker /internal/config")
+                self.assertNotIn("team.cloudflareaccess.com", str(error.exception))
+                self.assertNotIn("token=secret", str(error.exception))
+                self.assertEqual(opener.return_value.open.call_count, 1)
+        self.assertIsNone(scan.NoRedirect().redirect_request(None, None, 302, "", {}, "https://elsewhere.test"))
+
+    @patch("scripts.scan.time.sleep")
+    @patch("scripts.scan.urllib.request.build_opener")
+    def test_retries_use_discord_headers_or_payload_and_honor_long_delays(self, opener, sleep):
+        client = opener.return_value
+        client.open.side_effect = [
+            self.http_error(429, b'{"retry_after":5}', {"Retry-After": "0.75"}),
+            self.http_error(429, b'{"retry_after":1.5}', {}),
+            Response(b'{"id":"sent"}', {"Content-Type": "application/json"}),
+        ]
+        with redirect_stdout(io.StringIO()):
+            scan.request_json("https://example.test", endpoint="Discord create message", data={}, retry_safe=False)
+        self.assertEqual(sleep.call_args_list, [call(0.75), call(1.5)])
+
+        sleep.reset_mock()
+        client.open.side_effect = self.http_error(429, b'{"retry_after":180}', {})
+        with self.assertRaisesRegex(scan.ResponseError, "Rate limited"):
+            scan.request_json("https://example.test", endpoint="Discord create message", data={}, retry_safe=False)
+        sleep.assert_not_called()
+
+    @patch("scripts.scan.time.sleep")
+    @patch("scripts.scan.urllib.request.build_opener")
+    def test_read_network_failures_retry_but_ambiguous_discord_mutations_do_not(self, opener, sleep):
+        client = opener.return_value
+        client.open.side_effect = [URLError("secret"), Response(b"{}", {"Content-Type": "application/json"})]
+        with redirect_stdout(io.StringIO()):
+            scan.request_json("https://example.test", endpoint="Steam")
+        sleep.assert_called_once_with(0.5)
+        client.open.reset_mock()
+        client.open.side_effect = TimeoutError("secret")
+        with self.assertRaisesRegex(scan.ResponseError, "network request failed") as error:
+            scan.request_json("https://example.test", endpoint="Discord", data={}, retry_safe=False)
+        self.assertNotIn("secret", str(error.exception))
+        self.assertEqual(client.open.call_count, 1)
+
+    @patch("scripts.scan.request_json")
+    def test_worker_origin_is_validated_and_joined_once(self, request):
+        with patch.dict(os.environ, {"WORKER_URL": " https://worker.example/ ", "SCAN_SECRET": "existing"}):
+            scan.worker_client()("config")
+        request.assert_called_once_with(
+            "https://worker.example/internal/config", endpoint="Worker /internal/config", data=None,
+            headers={"Authorization": "Bearer existing"},
+        )
+        for url in ("https://worker.example/interactions", "http://worker.example", "https://user:pw@worker.example",
+                    "https://worker.example?secret=pw", "https://worker.example:invalid", "https://[broken"):
+            with self.subTest(url=url), patch.dict(os.environ, {"WORKER_URL": url}):
+                with self.assertRaisesRegex(scan.ScanError, "HTTPS origin") as error:
+                    scan.worker_client()
+                self.assertNotIn("pw", str(error.exception))
+
+
+def steam_item(app, until=1_900_000_000, discount=80, original="₹1,000", final="₹200"):
+    return {
+        "appid": int(app), "type": 0, "success": 1, "visible": True,
+        "best_purchase_option": {
+            "packageid": 100, "formatted_original_price": original, "formatted_final_price": final,
+            "discount_pct": discount, "active_discounts": [{"discount_end_date": until}],
+        },
+    }
+
+
+class SteamTests(unittest.TestCase):
+    def test_indian_grouping_and_minor_units(self):
+        self.assertEqual(scan.format_inr(12_345_678), "₹1,23,456.78")
+        self.assertEqual(scan.format_inr(100_000), "₹1,000")
+        self.assertEqual(scan.format_inr(0), "₹0")
+        self.assertEqual(scan.inr("₹1,23,456.78"), 12_345_678)
+        self.assertIsNone(scan.inr("EUR 100"))
+        self.assertIsNone(scan.inr("₹1,,234"))
+
+    def test_sale_details_detect_expiry_and_keep_legacy_key(self):
+        base, = parse_deals(row("123", 80, "₹1,000", "₹200"))
+        confirmed = scan.confirm_steam(base, steam_item("123"), 1_800_000_000)
+        self.assertEqual(confirmed.key, "123:1900000000")
+        self.assertEqual(confirmed.legacy, "123:80:20000")
+        self.assertEqual(confirmed.embed()["thumbnail"]["url"], "https://cdn.akamai.steamstatic.com/test.jpg")
+        self.assertFalse("footer" in confirmed.embed())
+        self.assertIsNone(scan.confirm_steam(base, steam_item("123"), confirmed.ends))
+        self.assertIsNone(scan.confirm_steam(base, steam_item("123", original="$10", final="$2"), 1))
+        self.assertIsNone(scan.confirm_steam(base, steam_item("123", final="unavailable"), 1))
+        self.assertIsNone(scan.confirm_steam(base, {"success": 1, "best_purchase_option": []}, 1))
+
+    @patch("scripts.scan.time.sleep")
+    @patch("scripts.scan.request_json")
+    def test_pagination_and_regional_detail_validation(self, request, _sleep):
+        request.side_effect = [
+            {"results_html": row("123", 80, "₹1,000", "₹200"), "start": 0, "total_count": 100},
+            {"results_html": row("124", 90, "₹500", "₹50") + row("125", 90, "$10", "$1"),
+             "start": 50, "total_count": 100},
+            {"response": {"store_items": [steam_item("123"), steam_item("124", discount=90, final="₹100"), None]}},
+        ]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual([deal.app for deal in scan.scan_steam()], ["123", "124"])
+        first, second, details = [item.args[0] for item in request.call_args_list]
+        self.assertIn("start=0", first)
+        self.assertIn("start=50", second)
+        self.assertIn("cc=in", second)
+        self.assertIn('"country_code":"IN"', parse_qs(urlsplit(details).query)["input_json"][0])
+
+    @patch("scripts.scan.request_json", return_value={"results_html": "<html></html>", "start": 50})
+    def test_malformed_offset_rejected(self, request):
+        with self.assertRaisesRegex(scan.ScanError, "pagination offset"):
+            scan.scan_steam()
+
+
+START = "2026-12-24T16:00:00.000Z"
+END = "2026-12-25T16:00:00.000Z"
+ACTIVE = scan.epic_timestamp(START) + 3600
+
+
+def epic_game():
+    return {
+        "title": "A real game", "offerType": "BASE_GAME", "namespace": "studio", "id": "promotion-1",
+        "productSlug": "example-game", "categories": [{"path": "games"}, {"path": "freegames"}],
+        "price": {"totalPrice": {"discountPrice": 0, "originalPrice": 129950, "currencyCode": "INR"}},
+        "promotions": {"promotionalOffers": [{"promotionalOffers": [{
+            "startDate": START, "endDate": END,
+            "discountSetting": {"discountType": "PERCENTAGE", "discountPercentage": 0},
+        }]}]},
+        "keyImages": [{"type": "OfferImageWide", "url": "https://cdn1.epicgames.com/example.jpg"}],
+    }
+
+
+class EpicTests(unittest.TestCase):
+    def test_claimable_game_and_embed(self):
+        offer = scan.parse_epic(epic_game(), ACTIVE)
+        self.assertEqual(offer.url, "https://store.epicgames.com/en-US/p/example-game")
+        embed = offer.embed()
+        self.assertEqual(embed["fields"][0]["value"], "₹1,299.50")
+        self.assertEqual(embed["fields"][1]["value"], "Free to keep (₹0)")
+        self.assertIn(f"<t:{offer.ends}:F>", embed["fields"][2]["value"])
+        self.assertNotIn("footer", embed)
+        self.assertEqual(embed["thumbnail"]["url"], "https://cdn1.epicgames.com/example.jpg")
+
+    def test_only_active_promotion_includes_start_and_excludes_end(self):
+        game = epic_game()
+        self.assertIsNone(scan.parse_epic(game, scan.epic_timestamp(START) - 1))
+        self.assertIsNotNone(scan.parse_epic(game, scan.epic_timestamp(START)))
+        self.assertIsNotNone(scan.parse_epic(game, scan.epic_timestamp(END) - 1))
+        self.assertIsNone(scan.parse_epic(game, scan.epic_timestamp(END)))
+        promotions = game["promotions"]
+        promotions["upcomingPromotionalOffers"] = promotions.pop("promotionalOffers")
+        self.assertIsNone(scan.parse_epic(game, ACTIVE))
+        self.assertEqual(scan.epic_timestamp("2026-12-25T16:00:00"), 0)
+
+    def test_excludes_unclaimable_and_non_game_items(self):
+        for changes in (
+            {"offerType": "DEMO"}, {"offerType": "ADD_ON"}, {"title": "The Game Free Weekend"},
+            {"title": "Another Game Trial"}, {"categories": [{"path": "games"}, {"path": "freegames"}, {"path": "games/demo"}]},
+            {"promotions": None}, {"price": {"totalPrice": {"discountPrice": 100}}},
+            {"price": {"totalPrice": {"discountPrice": 0, "originalPrice": 0}}},
+            {"title": "Mystery Game 2 - Holiday Sale"}, {"productSlug": "https://different.example/evil"},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIsNone(scan.parse_epic({**epic_game(), **changes}, ACTIVE))
+
+    def test_revealed_mystery_and_missing_prices_or_images(self):
+        game = epic_game()
+        game["offerType"] = "OTHERS"
+        game["categories"].append({"path": "freegames/vaulted"})
+        game["price"]["totalPrice"]["originalPrice"] = 0
+        game["keyImages"] = [{"type": "OfferImageWide", "url": "https://untrusted.test/image.png"}]
+        offer = scan.parse_epic(game, ACTIVE)
+        self.assertEqual(offer.original, "")
+        self.assertNotIn("thumbnail", offer.embed())
+        self.assertIsNotNone(scan.parse_epic({**game, "price": None}, ACTIVE))
+        self.assertIsNone(scan.parse_epic({**game, "productSlug": "[]", "urlSlug": "holidaysale-mysterygame1"}, ACTIVE))
+
+    @patch("scripts.scan.time.time", return_value=ACTIVE)
+    @patch("scripts.scan.request_json")
+    def test_multiple_simultaneous_giveaways_and_malformed_api(self, request, _time):
+        first = epic_game()
+        second = {**first, "id": "promotion-2", "productSlug": "another-game", "title": "Another game"}
+        request.return_value = {"data": {"Catalog": {"searchStore": {"elements": [first, first, None, second]}}}}
+        with redirect_stdout(io.StringIO()):
+            offers = scan.scan_epic()
+        self.assertEqual(len(offers), 2)
+        self.assertNotEqual(offers[0].key, offers[1].key)
+        self.assertIn("country=IN&allowCountries=IN", request.call_args.args[0])
+        request.return_value = {"errors": [{"message": "invalid"}]}
+        with self.assertRaisesRegex(scan.ScanError, "expected a catalog"):
+            scan.scan_epic()
+
+
+class ScannerTests(unittest.TestCase):
+    @patch("scripts.scan.post_offer")
+    @patch("scripts.scan.scan_steam")
+    @patch("scripts.scan.scan_epic")
+    @patch("scripts.scan.worker_client")
+    def test_dry_run_uses_read_only_history_even_when_paused(self, client, epic, steam, post):
+        internal = client.return_value
+        internal.side_effect = lambda path, data=None: (
+            {"channel": None, "enabled": 0, "discount": 70, "max_posts": 1, "epic": {"channel": None, "enabled": 0}}
+            if path == "config" else {"seen": []}
+        )
+        base, = parse_deals(row("123", 80, "₹1,000", "₹200"))
+        steam.return_value = [scan.confirm_steam(base, steam_item("123"), 1)]
+        epic.return_value = [scan.parse_epic(epic_game(), ACTIVE)]
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(scan.run(dry_run=True, use_worker=True), 0)
+        steam.assert_called_once()
+        epic.assert_called_once()
+        post.assert_not_called()
+        self.assertIn("Steam dry run", output.getvalue())
+        self.assertIn("Epic Games dry run", output.getvalue())
+        observations = [(path, details["observe"]) for path, details in (c.args for c in internal.call_args_list if len(c.args) == 2)]
+        self.assertEqual(observations, [("offers/seen", False)] * 2)
+
+    @patch("scripts.scan.scan_steam", side_effect=scan.ScanError("upstream temporarily unavailable"))
+    @patch("scripts.scan.scan_epic", return_value=[])
+    @patch("scripts.scan.worker_client")
+    def test_standalone_scan_attempts_both_stores_when_one_fails(self, client, epic, steam):
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(scan.run(dry_run=True), 1)
+        self.assertIn("Steam scan failed", output.getvalue())
+        self.assertIn("Epic Games: 0 eligible", output.getvalue())
+        steam.assert_called_once()
+        epic.assert_called_once()
+        client.assert_not_called()
+
+    @patch("scripts.scan.request_json")
+    def test_delivery_reserves_and_releases_only_definite_rejections(self, request):
+        base, = parse_deals(row("123", 80, "₹1,000", "₹200"))
+        deal = scan.confirm_steam(base, steam_item("123", until=int(scan.time.time()) + 10000), 1)
+        internal = Mock(return_value={"claimed": True, "released": True})
+        channel = "140100000000000002"
+        request.side_effect = scan.ResponseError("Discord rejected request", 403)
+        with self.assertRaises(scan.ResponseError):
+            scan.post_offer(internal, "steam", deal, channel, "synthetic")
+        self.assertEqual([entry.args[0] for entry in internal.call_args_list], ["offers/claim", "offers/release"])
+        self.assertEqual(internal.call_args_list[0].args[1], internal.call_args_list[1].args[1])
+
+        internal.reset_mock()
+        request.side_effect = scan.ResponseError("ambiguous error", None)
+        with self.assertRaisesRegex(scan.ScanError, "remains reserved"):
+            scan.post_offer(internal, "steam", deal, channel, "synthetic")
+        self.assertEqual([entry.args[0] for entry in internal.call_args_list], ["offers/claim"])
+        self.assertTrue(request.call_args.kwargs["data"]["enforce_nonce"])
+        self.assertEqual(len(request.call_args.kwargs["data"]["nonce"]), 24)
+        self.assertFalse(request.call_args.kwargs["retry_safe"])
 
 
 if __name__ == "__main__":

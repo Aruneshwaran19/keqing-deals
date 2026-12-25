@@ -1,6 +1,11 @@
-name: Steam deals
+name: Keqing Deals
 on:
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Fetch and validate both stores without posting or recording offers
+        type: boolean
+        default: true
   schedule:
     - cron: '17,47 * * * *'
 permissions:
@@ -13,10 +18,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - name: Scan and post
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan Steam and Epic Games
         env:
           WORKER_URL: ${{ secrets.WORKER_URL }}
           SCAN_SECRET: ${{ secrets.SCAN_SECRET }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
-        run: python3 scripts/scan.py
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          if [[ "$DRY_RUN" == "true" ]]; then
+            python3 scripts/scan.py --dry-run --use-worker
+          else
+            python3 scripts/scan.py
+          fi
