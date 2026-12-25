@@ -1,0 +1,22 @@
+name: Steam deals
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: steam-deals
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan and post
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          SCAN_SECRET: ${{ secrets.SCAN_SECRET }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+        run: python3 scripts/scan.py

@@ -1,0 +1,13 @@
+CREATE TABLE IF NOT EXISTS settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  channel TEXT,
+  discount INTEGER NOT NULL DEFAULT 80 CHECK (discount BETWEEN 1 AND 100),
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0,1)),
+  max_posts INTEGER NOT NULL DEFAULT 5 CHECK (max_posts BETWEEN 1 AND 10)
+);
+INSERT OR IGNORE INTO settings (id) VALUES (1);
+CREATE TABLE IF NOT EXISTS sent (
+  fingerprint TEXT PRIMARY KEY,
+  posted_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sent_date ON sent(posted_at);

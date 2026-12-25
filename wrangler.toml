@@ -1,0 +1,11 @@
+name = "keqing-deal"
+main = "src/worker.mjs"
+compatibility_date = "2026-12-01"
+
+[vars]
+GUILD_ID = "1401044672591302829"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "keqing-deal"
+database_id = "a68816bb-9b8c-40de-8822-8faf26f63944"
