@@ -32,6 +32,7 @@ function setup(t, { legacy = false } = {}) {
     sql.exec(readSql("migrations/0002_store_announcements.sql"));
   };
   migrate();
+  sql.exec(readSql("migrations/0003_steam_review_rating.sql"));
   const db = {
     prepare(query) {
       const statement = sql.prepare(query);
@@ -132,7 +133,7 @@ test("internal routes authenticate, validate methods, media type and JSON, and r
   const config = await internal(fixture, "config");
   assert.equal(config.headers.get("Cache-Control"), "no-store");
   assert.deepEqual(await config.json(), {
-    channel: null, discount: 80, enabled: 0, max_posts: 5, epic: { channel: null, enabled: 0 },
+    channel: null, discount: 80, enabled: 0, max_posts: 5, min_rating: 7, epic: { channel: null, enabled: 0 },
   });
 });
 
@@ -174,42 +175,160 @@ test("command permissions, checks for channels and Steam limits, and independent
   await dispatch(fixture, command("deals", "limit", 7));
   assert.match((await dispatch(fixture, command("epic", "limit", 1))).data.content, /Unknown/);
   assert.deepEqual(await (await internal(fixture, "config")).json(), {
-    channel: steamChannel, discount: 65, enabled: 0, max_posts: 7,
+    channel: steamChannel, discount: 65, enabled: 0, max_posts: 7, min_rating: 7,
     epic: { channel: epicChannel, enabled: 1 },
   });
   assert.match((await dispatch(fixture, command("epic", "status"))).data.content, /Epic Games settings/);
   assert.deepEqual(commands.map(({ name, options }) => [name, options.map(option => option.name)]), [
-    ["deals", ["channel", "discount", "limit", "toggle", "status", "test"]],
+    ["deals", ["channel", "discount", "rating", "limit", "toggle", "status", "test"]],
     ["epic", ["channel", "toggle", "status", "test"]],
   ]);
 });
 
-test("test commands defer then send store-specific embeds and retry Discord rate limits", async t => {
+test("rating choices, permissions, persistence, and Steam status", async t => {
+  const fixture = setup(t);
+  const rating = commands[0].options.find(option => option.name === "rating");
+  assert.deepEqual(rating.options[0].choices.map(choice => choice.name), [
+    "Any", "Mostly Positive", "Positive", "Very Positive", "Overwhelmingly Positive",
+  ]);
+  assert.match((await dispatch(fixture, command("deals", "status"))).data.content, /Positive and above/);
+  assert.match((await dispatch(fixture, command("deals", "rating", 9, { member: { permissions: "0" } }))).data.content, /permission/);
+  assert.match((await dispatch(fixture, command("deals", "rating", 5))).data.content, /Choose a minimum rating/);
+  assert.match((await dispatch(fixture, command("epic", "rating", 9))).data.content, /Unknown/);
+  assert.match((await dispatch(fixture, command("deals", "rating", 9))).data.content, /Overwhelmingly Positive and above/);
+  assert.equal((await (await internal(fixture, "config")).json()).min_rating, 9);
+  assert.match((await dispatch(fixture, command("deals", "rating", 0))).data.content, /Minimum review rating: Any\n/);
+  assert.doesNotMatch((await dispatch(fixture, command("epic", "status"))).data.content, /rating/);
+});
+
+test("both test commands send their embed and return a final ephemeral confirmation", async t => {
   const fixture = setup(t);
   await dispatch(fixture, command("deals", "channel", steamChannel));
   await dispatch(fixture, command("epic", "channel", epicChannel));
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "PATCH") throw new TypeError("simulated deferred webhook transport failure");
     calls.push({ url, ...options, body: JSON.parse(options.body) });
     if (calls.length === 1) return Response.json({ retry_after: 0 }, { status: 429 });
     return Response.json({});
   });
-  for (const name of ["deals", "epic"]) {
-    const reply = await dispatch(fixture, command(name, "test", undefined, {
+  for (const [name, channel] of [["deals", steamChannel], ["epic", epicChannel]]) {
+    const response = await dispatch(fixture, command(name, "test", undefined, {
       application_id: "140100000000000004", token: "test-interaction",
     }));
-    assert.deepEqual(reply, { type: 5, data: { flags: 64 } });
-    await Promise.all(fixture.pending);
+    assert.deepEqual(response, {
+      type: 4, data: { content: "Test announcement sent to <#" + channel + ">.", flags: 64, allowed_mentions: { parse: [] } },
+    });
   }
-  assert.equal(calls.length, 5);
+  assert.equal(fixture.pending.length, 0);
+  assert.equal(calls.length, 3);
   assert.equal(calls[0].url, calls[1].url);
-  assert.match(calls[1].url, new RegExp(steamChannel));
-  assert.match(calls[3].url, new RegExp(epicChannel));
-  assert.notEqual(calls[1].body.embeds[0].color, calls[3].body.embeds[0].color);
-  assert.match(calls[1].body.embeds[0].title, /test/);
-  assert.match(calls[3].body.embeds[0].fields[1].value, /Free to keep/);
-  assert.equal(calls[2].method, "PATCH");
-  assert.equal(calls[2].headers.Authorization, undefined);
+  assert.equal(calls[1].url, "https://discord.com/api/v10/channels/" + steamChannel + "/messages");
+  assert.equal(calls[2].url, "https://discord.com/api/v10/channels/" + epicChannel + "/messages");
+  assert.ok(calls.every(call => call.method === "POST" && call.headers.Authorization === "Bot test-token"));
+  assert.ok(calls.every(call => call.redirect === "manual"));
+  const steam = calls[1].body.embeds[0];
+  const epic = calls[2].body.embeds[0];
+  assert.notEqual(steam.color, epic.color);
+  assert.equal(epic.description, "**FREE TO KEEP**");
+  assert.match(epic.fields[1].value, /\*\*\$0\*\*/);
+  assert.deepEqual(steam.fields.map(field => field.name).filter(name => name !== "Steam reviews"),
+    epic.fields.map(field => field.name));
+  for (const embed of [steam, epic]) {
+    assert.match(embed.title, /^\[Test\]/);
+    assert.match(embed.image.url, /^https:\/\//);
+    assert.equal(embed.fields.at(-2).value, "Sample only");
+    assert.equal(embed.thumbnail, undefined);
+    for (const field of embed.fields) {
+      assert.ok(typeof field.name === "string" && field.name.length > 0);
+      assert.ok(typeof field.value === "string" && field.value.length > 0);
+    }
+  }
+});
+
+test("both test commands surface Discord rejections with sanitized validation logs", async t => {
+  const fixture = setup(t);
+  await dispatch(fixture, command("deals", "channel", steamChannel));
+  await dispatch(fixture, command("epic", "channel", epicChannel));
+  const logs = t.mock.method(console, "error", () => {});
+  const fetch = t.mock.method(globalThis, "fetch", async url => {
+    if (url.includes(steamChannel)) {
+      return Response.json({
+        code: 50035, message: "could contain test-token",
+        errors: {
+          embeds: { 0: { image: { url: { _errors: [
+            { code: "URL_TYPE_INVALID_URL", message: "could contain synthetic-interaction-token" },
+          ] } } } },
+          "synthetic-interaction-token": { _errors: [{ code: "test-token" }] },
+        },
+      }, { status: 400 });
+    }
+    return Response.json({ code: 50013, message: "Missing Permissions" }, { status: 403 });
+  });
+  for (const [name, text] of [["deals", /rejected the test announcement payload/], ["epic", /Send Messages/]]) {
+    const response = await dispatch(fixture, command(name, "test", undefined, { token: "synthetic-interaction-token" }));
+    assert.equal(response.type, 4);
+    assert.equal(response.data.flags, 64);
+    assert.match(response.data.content, text);
+  }
+  assert.deepEqual(logs.mock.calls.map(call => call.arguments[1]), [
+    { store: "Steam", status: 400, code: 50035, validation: [{ field: "embeds[0].image.url", code: "URL_TYPE_INVALID_URL" }] },
+    { store: "Epic Games", status: 403, code: 50013, validation: [] },
+  ]);
+  assert.doesNotMatch(JSON.stringify(logs.mock.calls.map(call => call.arguments)), /test-token|synthetic-interaction-token/);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(fixture.pending.length, 0);
+});
+
+test("test commands return a final result for network errors and rate limits beyond the deadline", async t => {
+  const fixture = setup(t);
+  await dispatch(fixture, command("deals", "channel", steamChannel));
+  await dispatch(fixture, command("epic", "channel", epicChannel));
+  const logs = t.mock.method(console, "error", () => {});
+  const fetch = t.mock.method(globalThis, "fetch", async url => {
+    if (url.includes(steamChannel)) throw new TypeError("transport included test-token");
+    return Response.json({ code: 20028, retry_after: 3 }, { status: 429 });
+  });
+  const steam = await dispatch(fixture, command("deals", "test"));
+  const epic = await dispatch(fixture, command("epic", "test"));
+  assert.equal(steam.type, 4);
+  assert.match(steam.data.content, /could not be confirmed/);
+  assert.equal(epic.type, 4);
+  assert.match(epic.data.content, /rate limited/);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.doesNotMatch(JSON.stringify(logs.mock.calls.map(call => call.arguments)), /test-token/);
+});
+
+test("a slow send is aborted at the test deadline and receives a final timeout message", async t => {
+  const fixture = setup(t);
+  await dispatch(fixture, command("epic", "channel", epicChannel));
+  t.mock.method(console, "error", () => {});
+  let signal;
+  t.mock.method(globalThis, "fetch", (_url, options) => {
+    signal = options.signal;
+    return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  });
+  const response = await dispatch(fixture, command("epic", "test"));
+  assert.equal(response.type, 4);
+  assert.equal(response.data.flags, 64);
+  assert.match(response.data.content, /did not finish in time/);
+  assert.equal(signal.aborted, true);
+  assert.equal(fixture.pending.length, 0);
+});
+
+test("a Discord redirect is returned as a final error and its destination stays out of logs", async t => {
+  const fixture = setup(t);
+  await dispatch(fixture, command("deals", "channel", steamChannel));
+  const logs = t.mock.method(console, "error", () => {});
+  const fetch = t.mock.method(globalThis, "fetch", (_url, options) => {
+    assert.equal(options.redirect, "manual");
+    return new Response(null, { status: 302, headers: { Location: "https://example.test/sensitive" } });
+  });
+  const response = await dispatch(fixture, command("deals", "test"));
+  assert.equal(response.type, 4);
+  assert.match(response.data.content, /unexpected redirect/);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(logs.mock.calls[0].arguments[1], { store: "Steam", status: 302, code: null, validation: [] });
 });
 
 test("migrations preserve legacy settings and history and can run twice", async t => {
@@ -217,7 +336,7 @@ test("migrations preserve legacy settings and history and can run twice", async 
   fixture.sql.exec("UPDATE epic_settings SET enabled=1");
   fixture.migrate();
   assert.deepEqual(await (await internal(fixture, "config")).json(), {
-    channel: steamChannel, discount: 63, enabled: 1, max_posts: 7, epic: { channel: null, enabled: 1 },
+    channel: steamChannel, discount: 63, enabled: 1, max_posts: 7, min_rating: 7, epic: { channel: null, enabled: 1 },
   });
   assert.deepEqual(await (await internal(fixture, "seen", { keys: ["456:60:5000"] })).json(), {
     seen: ["456:60:5000"],

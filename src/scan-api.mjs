@@ -28,7 +28,7 @@ export async function readBytes(request, limit = 131072) {
 }
 
 export const steamSettings = env =>
-  env.DB.prepare("SELECT channel, discount, enabled, max_posts FROM settings WHERE id=1").first();
+  env.DB.prepare("SELECT channel, discount, enabled, max_posts, min_rating FROM settings WHERE id=1").first();
 export const epicSettings = env =>
   env.DB.prepare("SELECT channel, enabled FROM epic_settings WHERE id=1").first();
 

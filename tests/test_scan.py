@@ -1,5 +1,6 @@
 import unittest
 import io
+import json
 import os
 from contextlib import redirect_stdout
 from email.message import Message
@@ -43,9 +44,9 @@ class Tests(unittest.TestCase):
 
     def test_threshold_and_dedupe(self):
         deals=parse_deals(row("1",80,"₹100","₹20")+row("2",90,"₹100","₹10")+row("3",50,"₹100","₹50"))
-        self.assertEqual([d.app for d in select_deals(deals,80,set(),1)],["2"])
-        self.assertEqual([d.app for d in select_deals(deals,80,{deals[1].key},10)],["1"])
-        self.assertEqual([d.app for d in select_deals(deals,50,set(),10)],["2","1","3"])
+        self.assertEqual([d.app for d in select_deals(deals,80,set(),1,0)],["2"])
+        self.assertEqual([d.app for d in select_deals(deals,80,{deals[1].key},10,0)],["1"])
+        self.assertEqual([d.app for d in select_deals(deals,50,set(),10,0)],["2","1","3"])
 
 
 class Response(io.BytesIO):
@@ -175,6 +176,9 @@ class HttpTests(unittest.TestCase):
 def steam_item(app, until=1_900_000_000, discount=80, original="₹1,000", final="₹200"):
     return {
         "appid": int(app), "type": 0, "success": 1, "visible": True,
+        "reviews": {"summary_filtered": {
+            "review_count": 12345, "percent_positive": 93, "review_score": 8, "review_score_label": "Very Positive",
+        }},
         "best_purchase_option": {
             "packageid": 100, "formatted_original_price": original, "formatted_final_price": final,
             "discount_pct": discount, "active_discounts": [{"discount_end_date": until}],
@@ -196,7 +200,7 @@ class SteamTests(unittest.TestCase):
         confirmed = scan.confirm_steam(base, steam_item("123"), 1_800_000_000)
         self.assertEqual(confirmed.key, "123:1900000000")
         self.assertEqual(confirmed.legacy, "123:80:20000")
-        self.assertEqual(confirmed.embed()["thumbnail"]["url"], "https://cdn.akamai.steamstatic.com/test.jpg")
+        self.assertEqual(confirmed.embed()["image"]["url"], "https://cdn.akamai.steamstatic.com/test.jpg")
         self.assertFalse("footer" in confirmed.embed())
         self.assertIsNone(scan.confirm_steam(base, steam_item("123"), confirmed.ends))
         self.assertIsNone(scan.confirm_steam(base, steam_item("123", original="$10", final="$2"), 1))
@@ -219,6 +223,68 @@ class SteamTests(unittest.TestCase):
         self.assertIn("start=50", second)
         self.assertIn("cc=in", second)
         self.assertIn('"country_code":"IN"', parse_qs(urlsplit(details).query)["input_json"][0])
+        self.assertTrue(json.loads(parse_qs(urlsplit(details).query)["input_json"][0])["data_request"]["include_reviews"])
+
+    def test_review_filter_uses_overall_classification_and_filters_before_limit(self):
+        specs = [
+            ("1", 99, None, ""),
+            ("2", 95, 6, "Mostly Positive"),
+            ("3", 90, 7, "Positive"),
+            ("4", 40, 9, "Overwhelmingly Positive"),
+            ("5", 80, 8, "Very Positive"),
+        ]
+        deals = []
+        for app, discount, score, label in specs:
+            base, = parse_deals(row(app, discount, "₹1,000", "₹200"))
+            item = steam_item(app, discount=discount)
+            item["reviews"]["summary_filtered"].update(review_score=score, review_score_label=label)
+            item["reviews"]["summary_language_specific"] = {"review_score": 9}
+            deals.append(scan.confirm_steam(base, item, 1))
+        self.assertEqual([deal.app for deal in select_deals(deals, 50, set(), 1)], ["3"])
+        self.assertEqual([deal.app for deal in select_deals(deals, 50, set(), 5, 6)], ["2", "3", "5"])
+        self.assertEqual([deal.app for deal in select_deals(deals, 50, set(), 5, 8)], ["5"])
+        self.assertEqual(select_deals(deals, 50, set(), 5, 9), [])
+        self.assertEqual([deal.app for deal in select_deals(deals, 50, set(), 1, 0)], ["1"])
+        self.assertEqual(deals[2].embed()["fields"][2]["value"], "Positive · 93% positive · 12,345 reviews")
+
+    def test_no_overall_reviews_and_partial_summary(self):
+        self.assertIsNone(scan.steam_reviews({"reviews": {"summary_language_specific": {"review_score": 9}}}))
+        self.assertIsNone(scan.steam_reviews({"reviews": {"summary_filtered": {"review_count": 0}}}))
+        partial = scan.steam_reviews({"reviews": {"summary_filtered": {"review_count": 1, "percent_positive": 0}}})
+        self.assertIsNone(partial.score)
+        self.assertEqual(partial.display(), "0% positive · 1 review")
+        self.assertEqual(scan.steam_reviews({"reviews": {"summary_filtered": {"review_score": 7}}}).display(), "Positive")
+        self.assertEqual(scan.steam_reviews({"reviews": {"summary_filtered": {"review_score_label": "Mixed"}}}).score, 5)
+
+    @patch("scripts.scan.steam_items")
+    def test_us_price_matches_indian_package_and_uses_distinct_discount(self, items):
+        base, = parse_deals(row("123", 80, "₹1,000", "₹200"))
+        indian = steam_item("123")
+        indian["assets"] = {"main_capsule": "capsule_616x353.jpg"}
+        deal = scan.confirm_steam(base, indian, 1)
+        us = steam_item("123", until=1_900_003_600, discount=50, original="$49.98", final="$24.99")
+        us["purchase_options"] = [us["best_purchase_option"]]
+        us["best_purchase_option"] = {**us["best_purchase_option"], "packageid": 999}
+        items.return_value = {"123": us}
+        enriched, = scan.with_steam_us_prices([deal])
+        items.assert_called_once_with(["123"], "US", include_all_purchase_options=True)
+        embed = enriched.embed()
+        self.assertEqual(embed["description"], "**-80%**")
+        self.assertEqual(embed["fields"][0]["value"], "~~₹1,000~~ → **₹200** (80% off)")
+        self.assertEqual(embed["fields"][1]["value"], "~~$49.98~~ → **$24.99** (50% off)")
+        self.assertEqual(embed["fields"][3]["value"],
+                         "India · <t:1900000000:F> (<t:1900000000:R>)\n"
+                         "United States · <t:1900003600:F> (<t:1900003600:R>)")
+        self.assertTrue(embed["image"]["url"].endswith("/123/capsule_616x353.jpg"))
+        self.assertEqual(enriched.key, deal.key)
+        us["purchase_options"][0]["formatted_final_price"] = "€24.99"
+        self.assertIsNone(scan.steam_us_price(deal, us, 1))
+        regular = steam_item("123", discount=0, original="", final="$49.99")
+        self.assertEqual(scan.steam_us_price(deal, regular, 1).display(), "**$49.99**")
+        items.side_effect = scan.ScanError("US unavailable")
+        with redirect_stdout(io.StringIO()):
+            unavailable, = scan.with_steam_us_prices([deal])
+        self.assertEqual(unavailable.embed()["fields"][1]["value"], "Unavailable")
 
     @patch("scripts.scan.request_json", return_value={"results_html": "<html></html>", "start": 50})
     def test_malformed_offset_rejected(self, request):
@@ -249,11 +315,47 @@ class EpicTests(unittest.TestCase):
         offer = scan.parse_epic(epic_game(), ACTIVE)
         self.assertEqual(offer.url, "https://store.epicgames.com/en-US/p/example-game")
         embed = offer.embed()
-        self.assertEqual(embed["fields"][0]["value"], "₹1,299.50")
-        self.assertEqual(embed["fields"][1]["value"], "Free to keep (₹0)")
+        self.assertEqual(embed["description"], "**FREE TO KEEP**")
+        self.assertEqual(embed["fields"][0]["value"], "~~₹1,299.50~~ → **₹0**")
+        self.assertEqual(embed["fields"][1]["value"], "Unavailable")
         self.assertIn(f"<t:{offer.ends}:F>", embed["fields"][2]["value"])
+        self.assertIn(f"<t:{offer.ends}:R>", embed["fields"][2]["value"])
         self.assertNotIn("footer", embed)
-        self.assertEqual(embed["thumbnail"]["url"], "https://cdn1.epicgames.com/example.jpg")
+        self.assertEqual(embed["image"]["url"], "https://cdn1.epicgames.com/example.jpg")
+
+    @patch("scripts.scan.time.time", return_value=ACTIVE)
+    @patch("scripts.scan.request_json")
+    def test_epic_us_verifies_active_matching_offer_and_currency(self, request, _time):
+        indian = scan.parse_epic(epic_game(), ACTIVE)
+        us_game = epic_game()
+        us_game["price"]["totalPrice"].update(currencyCode="USD", originalPrice=2999)
+        wrong_offer = {**us_game, "id": "other"}
+        request.return_value = {"data": {"Catalog": {"searchStore": {"elements": [wrong_offer, us_game]}}}}
+        with redirect_stdout(io.StringIO()):
+            enriched, = scan.with_epic_us_prices([indian])
+        self.assertIn("country=US&allowCountries=US", request.call_args.args[0])
+        self.assertEqual(enriched.embed()["fields"][1]["value"], "~~$29.99~~ → **$0**")
+        self.assertEqual(enriched.key, indian.key)
+        us_game["price"]["totalPrice"]["currencyCode"] = "EUR"
+        with redirect_stdout(io.StringIO()):
+            unavailable, = scan.with_epic_us_prices([indian])
+        self.assertEqual(unavailable.embed()["fields"][1]["value"], "Unavailable")
+        request.reset_mock()
+        self.assertEqual(scan.with_epic_us_prices([]), [])
+        request.assert_not_called()
+
+    def test_steam_and_epic_share_the_announcement_layout(self):
+        base, = parse_deals(row("123", 80, "₹1,000", "₹200"))
+        steam = scan.confirm_steam(base, steam_item("123"), 1).embed()
+        epic = scan.parse_epic(epic_game(), ACTIVE).embed()
+        self.assertEqual(set(steam), set(epic))
+        self.assertEqual((steam["color"], epic["color"]), (0x1B9BF0, 0x673AB7))
+        for embed in (steam, epic):
+            self.assertEqual([field["inline"] for field in embed["fields"]], [True, True] + [False] * (len(embed["fields"]) - 2))
+            self.assertEqual([field["name"] for field in embed["fields"] if field["name"] != "Steam reviews"],
+                             ["India (INR)", "United States (USD)", "Offer ends", "Official store"])
+            self.assertIn(embed["url"], embed["fields"][-1]["value"])
+            self.assertNotIn("thumbnail", embed)
 
     def test_only_active_promotion_includes_start_and_excludes_end(self):
         game = epic_game()
@@ -284,8 +386,8 @@ class EpicTests(unittest.TestCase):
         game["price"]["totalPrice"]["originalPrice"] = 0
         game["keyImages"] = [{"type": "OfferImageWide", "url": "https://untrusted.test/image.png"}]
         offer = scan.parse_epic(game, ACTIVE)
-        self.assertEqual(offer.original, "")
-        self.assertNotIn("thumbnail", offer.embed())
+        self.assertEqual(offer.price.original, "")
+        self.assertNotIn("image", offer.embed())
         self.assertIsNotNone(scan.parse_epic({**game, "price": None}, ACTIVE))
         self.assertIsNone(scan.parse_epic({**game, "productSlug": "[]", "urlSlug": "holidaysale-mysterygame1"}, ACTIVE))
 
@@ -310,21 +412,29 @@ class ScannerTests(unittest.TestCase):
     @patch("scripts.scan.scan_steam")
     @patch("scripts.scan.scan_epic")
     @patch("scripts.scan.worker_client")
-    def test_dry_run_uses_read_only_history_even_when_paused(self, client, epic, steam, post):
+    @patch("scripts.scan.steam_items", return_value={})
+    @patch("scripts.scan.epic_offers", return_value=[])
+    def test_dry_run_uses_read_only_history_even_when_paused(self, _us_epic, us_steam, client, epic, steam, post):
         internal = client.return_value
         internal.side_effect = lambda path, data=None: (
             {"channel": None, "enabled": 0, "discount": 70, "max_posts": 1, "epic": {"channel": None, "enabled": 0}}
             if path == "config" else {"seen": []}
         )
         base, = parse_deals(row("123", 80, "₹1,000", "₹200"))
-        steam.return_value = [scan.confirm_steam(base, steam_item("123"), 1)]
+        other, = parse_deals(row("124", 50, "₹1,000", "₹500"))
+        steam.return_value = [
+            scan.confirm_steam(base, steam_item("123"), 1),
+            scan.confirm_steam(other, steam_item("124", discount=50), 1),
+        ]
         epic.return_value = [scan.parse_epic(epic_game(), ACTIVE)]
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(scan.run(dry_run=True, use_worker=True), 0)
         steam.assert_called_once()
         epic.assert_called_once()
         post.assert_not_called()
+        us_steam.assert_called_once_with(["123"], "US", include_all_purchase_options=True)
         self.assertIn("Steam dry run", output.getvalue())
+        self.assertIn("Very Positive · 93% positive · 12,345 reviews", output.getvalue())
         self.assertIn("Epic Games dry run", output.getvalue())
         observations = [(path, details["observe"]) for path, details in (c.args for c in internal.call_args_list if len(c.args) == 2)]
         self.assertEqual(observations, [("offers/seen", False)] * 2)

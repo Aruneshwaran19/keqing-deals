@@ -24,6 +24,12 @@ STEAM_SEARCH = "https://store.steampowered.com/search/results/"
 STEAM_ITEMS = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/"
 EPIC_PROMOTIONS = "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions"
 DISCORD = "https://discord.com/api/v10"
+DEFAULT_MIN_RATING = 7  # Steam's overall score for Positive.
+MIN_RATINGS = {0, 6, 7, 8, 9}
+STEAM_REVIEW_LABELS = (
+    "", "Overwhelmingly Negative", "Very Negative", "Negative", "Mostly Negative", "Mixed",
+    "Mostly Positive", "Positive", "Very Positive", "Overwhelmingly Positive",
+)
 SNOWFLAKE = re.compile(r"\d{17,20}", re.ASCII)
 INR_PRICE = re.compile(
     r"(?:₹|INR)\s*([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3})"
@@ -43,6 +49,59 @@ class ResponseError(ScanError):
 
 
 @dataclass(frozen=True)
+class ReviewSummary:
+    score: int | None
+    label: str
+    percent: int | None
+    count: int | None
+
+    def display(self):
+        parts = [self.label] if self.label else []
+        if self.percent is not None:
+            parts.append(f"{self.percent}% positive")
+        if self.count is not None:
+            parts.append(f"{self.count:,} {'review' if self.count == 1 else 'reviews'}")
+        return " · ".join(parts)
+
+
+@dataclass(frozen=True)
+class RegionalPrice:
+    current: str
+    original: str = ""
+    discount: int | None = None
+    ends: int | None = None
+
+    def display(self, show_discount=False):
+        sale = f"~~{self.original}~~ → " if self.original else ""
+        discount = f" ({self.discount}% off)" if show_discount else ""
+        return f"{sale}**{self.current}**{discount}"
+
+
+def announcement(title, url, store, color, label, india, us, ends, image, reviews=""):
+    def field(name, value, inline=False):
+        return {"name": name, "value": value, "inline": inline}
+
+    different_discounts = (
+        india is not None and us is not None and india.discount is not None
+        and us.discount is not None and india.discount != us.discount
+    )
+    fields = [
+        field("India (INR)", india.display(different_discounts) if india else "Unavailable", True),
+        field("United States (USD)", us.display(different_discounts) if us else "Unavailable", True),
+    ]
+    if reviews:
+        fields.append(field("Steam reviews", reviews))
+    expiration = f"<t:{ends}:F> (<t:{ends}:R>)" if ends else "Unavailable"
+    if us and us.ends and us.ends != ends:
+        expiration = f"India · {expiration}\nUnited States · <t:{us.ends}:F> (<t:{us.ends}:R>)"
+    fields.extend([field("Offer ends", expiration), field("Official store", f"[View on {store}]({url})")])
+    embed = {"title": title[:256], "url": url, "color": color, "description": f"**{label}**", "fields": fields}
+    if image:
+        embed["image"] = {"url": image}
+    return embed
+
+
+@dataclass(frozen=True)
 class Deal:
     app: str
     title: str
@@ -52,6 +111,9 @@ class Deal:
     cents: int
     image: str = ""
     ends: int = 0
+    reviews: ReviewSummary | None = None
+    package: int | None = None
+    us_price: RegionalPrice | None = None
 
     @property
     def key(self):
@@ -65,19 +127,11 @@ class Deal:
         return {"id": self.app, "end": self.ends, "legacy": self.legacy}
 
     def embed(self):
-        e = {
-            "title": self.title[:256],
-            "url": f"https://store.steampowered.com/app/{self.app}/",
-            "color": 0x1B9BF0,
-            "fields": [
-                {"name": "Discount", "value": f"-{self.discount}%", "inline": True},
-                {"name": "Original price", "value": self.original, "inline": True},
-                {"name": "Sale price", "value": self.final, "inline": True},
-            ],
-        }
-        if self.image:
-            e["thumbnail"] = {"url": self.image}
-        return e
+        return announcement(
+            self.title, f"https://store.steampowered.com/app/{self.app}/", "Steam", 0x1B9BF0,
+            f"-{self.discount}%", RegionalPrice(self.final, self.original, self.discount),
+            self.us_price, self.ends, self.image, self.reviews.display() if self.reviews else "",
+        )
 
 
 def normalize(s):
@@ -102,6 +156,11 @@ def format_inr(minor, decimals=2):
         tail = digits[-2:] + "," + tail
         digits = digits[:-2]
     return "₹" + tail + (f".{fractional:0{decimals}d}" if fractional else "")
+
+
+def format_usd(minor, decimals=2):
+    major, fractional = divmod(minor, 10 ** decimals)
+    return f"${major:,}" + (f".{fractional:0{decimals}d}" if fractional else "")
 
 
 def web_url(value):
@@ -313,6 +372,47 @@ def request_json(url, *, endpoint, data=None, headers=None, retry_safe=True):
             raise ResponseError(f"{endpoint}: network request failed ({type(error).__name__}).", None) from None
 
 
+def steam_reviews(item):
+    reviews = item.get("reviews")
+    overall = reviews.get("summary_filtered") if isinstance(reviews, dict) else None
+    if not isinstance(overall, dict):
+        return None
+    count = overall.get("review_count")
+    if type(count) is int and count == 0:
+        return None
+    percent = overall.get("percent_positive")
+    score = overall.get("review_score")
+    label = overall.get("review_score_label")
+    label = normalize(label)[:100] if isinstance(label, str) else ""
+    if type(score) is not int or not 1 <= score <= 9:
+        score = STEAM_REVIEW_LABELS.index(label) if label in STEAM_REVIEW_LABELS else 0
+    return ReviewSummary(
+        score or None,
+        label or STEAM_REVIEW_LABELS[score],
+        percent if type(percent) is int and 0 <= percent <= 100 else None,
+        count if type(count) is int and count > 0 else None,
+    )
+
+
+def steam_expiry(option, now):
+    windows = option.get("active_discounts")
+    return max((
+        window["discount_end_date"] for window in windows if isinstance(window, dict)
+        and type(window.get("discount_end_date")) is int and window["discount_end_date"] > now
+    ), default=None) if isinstance(windows, list) else None
+
+
+def steam_artwork(item, app):
+    assets = item.get("assets")
+    if not isinstance(assets, dict):
+        return ""
+    for key in ("main_capsule_2x", "main_capsule", "header_2x", "header"):
+        filename = assets.get(key)
+        if isinstance(filename, str) and re.fullmatch(r"(?:[a-f0-9]{40}/)?[a-zA-Z0-9_]+\.jpg", filename):
+            return f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{app}/{filename}"
+    return ""
+
+
 def confirm_steam(deal, item, now):
     if item.get("success") != 1 or item.get("visible") is not True or item.get("type", 0) != 0:
         return None
@@ -328,15 +428,69 @@ def confirm_steam(deal, item, now):
     new = inr(final) if isinstance(final, str) else None
     if discount == 100 and option.get("final_price_in_cents") in (0, "0") and new is None:
         new = 0
-    windows = option.get("active_discounts")
-    dates = [
-        window["discount_end_date"]
-        for window in windows if isinstance(window, dict)
-        and type(window.get("discount_end_date")) is int and window["discount_end_date"] > now
-    ] if isinstance(windows, list) else []
-    if not dates or old is None or new is None or old <= new:
+    ends = steam_expiry(option, now)
+    if not ends or old is None or new is None or old <= new:
         return None
-    return replace(deal, discount=discount, original=format_inr(old), final=format_inr(new), cents=new, ends=max(dates))
+    return replace(
+        deal, discount=discount, original=format_inr(old), final=format_inr(new),
+        cents=new, ends=ends, reviews=steam_reviews(item), package=option["packageid"],
+        image=steam_artwork(item, deal.app) or deal.image,
+    )
+
+
+def steam_items(ids, country, **data_request):
+    request = {
+        "ids": [{"appid": int(app)} for app in ids],
+        "context": {"language": "english", "country_code": country, "steam_realm": 1},
+        "data_request": data_request,
+    }
+    params = urlencode({"input_json": json.dumps(request, separators=(",", ":"))})
+    endpoint = f"Steam {country} sale details"
+    result = request_json(STEAM_ITEMS + "?" + params, endpoint=endpoint)
+    payload = result.get("response")
+    items = payload.get("store_items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise ScanError(f"{endpoint}: store_items missing.")
+    return {
+        str(item["appid"]): item for item in items
+        if isinstance(item, dict) and type(item.get("appid")) is int
+    }
+
+
+def steam_us_price(deal, item, now):
+    if deal.package is None or item.get("success") != 1 or item.get("visible") is not True:
+        return None
+    options = item.get("purchase_options")
+    options = options if isinstance(options, list) else []
+    for option in [item.get("best_purchase_option"), *options]:
+        if not isinstance(option, dict) or option.get("packageid") != deal.package or option.get("must_purchase_as_set"):
+            continue
+        final = option.get("formatted_final_price")
+        original = option.get("formatted_original_price")
+        usd = r"\$(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]{2})?"
+        discount = option.get("discount_pct", 0)
+        if type(discount) is not int or not 0 <= discount <= 100:
+            continue
+        verified_original = original if isinstance(original, str) and re.fullmatch(usd, original) else ""
+        if discount == 100 and verified_original and option.get("final_price_in_cents") in (0, "0"):
+            final = "$0"
+        if not isinstance(final, str) or not re.fullmatch(usd, final):
+            continue
+        return RegionalPrice(final, verified_original if discount and verified_original != final else "",
+                             discount, steam_expiry(option, now) if discount else None)
+    return None
+
+
+def with_steam_us_prices(deals):
+    if not deals:
+        return deals
+    try:
+        items = steam_items([deal.app for deal in deals], "US", include_all_purchase_options=True)
+    except ScanError as error:
+        print(f"Steam US prices unavailable. {error}")
+        return deals
+    now = int(time.time())
+    return [replace(deal, us_price=steam_us_price(deal, items.get(deal.app, {}), now)) for deal in deals]
 
 
 def scan_steam(pages=5):
@@ -368,27 +522,13 @@ def scan_steam(pages=5):
     app_ids = list(search_hits)
     for offset in range(0, len(app_ids), page_size):
         ids = app_ids[offset:offset + page_size]
-        request = {
-            "ids": [{"appid": int(app)} for app in ids],
-            "context": {"language": "english", "country_code": "IN", "steam_realm": 1},
-        }
-        params = urlencode({"input_json": json.dumps(request, separators=(",", ":"))})
-        result = request_json(STEAM_ITEMS + "?" + params, endpoint="Steam sale details")
-        payload = result.get("response")
-        items = payload.get("store_items") if isinstance(payload, dict) else None
-        if not isinstance(items, list):
-            raise ScanError("Steam sale details: store_items missing.")
-        batch = set(ids)
+        items = steam_items(ids, "IN", include_reviews=True, include_assets=True)
         now = int(time.time())
-        for item in items:
-            if not isinstance(item, dict) or type(item.get("appid")) is not int:
-                continue
-            app = str(item["appid"])
-            if app in batch:
-                deal = confirm_steam(search_hits[app], item, now)
+        for app in ids:
+            if app in items:
+                deal = confirm_steam(search_hits[app], items[app], now)
                 if deal:
                     confirmed.append(deal)
-                    batch.remove(app)
         if offset + page_size < len(app_ids):
             time.sleep(0.25)
     print(f"Steam: {len(confirmed)} current dated INR discounts from {len(search_hits)} indexed search offers.")
@@ -402,8 +542,8 @@ class Giveaway:
     url: str
     starts: int
     ends: int
-    original: str = ""
-    free: str = "Free to keep"
+    price: RegionalPrice | None = None
+    us_price: RegionalPrice | None = None
     image: str = ""
 
     @property
@@ -414,14 +554,10 @@ class Giveaway:
         return {"id": self.offer_id, "start": self.starts, "end": self.ends}
 
     def embed(self):
-        fields = [{"name": "Price", "value": self.free, "inline": True}]
-        if self.original:
-            fields.insert(0, {"name": "Original price", "value": self.original, "inline": True})
-        fields.append({"name": "Claim by", "value": f"<t:{self.ends}:F> (<t:{self.ends}:R>)", "inline": False})
-        embed = {"title": self.title[:256], "url": self.url, "color": 0x673AB7, "fields": fields}
-        if self.image:
-            embed["thumbnail"] = {"url": self.image}
-        return embed
+        return announcement(
+            self.title, self.url, "Epic Games Store", 0x673AB7, "FREE TO KEEP",
+            self.price, self.us_price, self.ends, self.image,
+        )
 
 
 def epic_timestamp(value):
@@ -483,13 +619,13 @@ def epic_image(game):
             (".epicgames.com", ".epicgamescdn.com", ".unrealengine.com")
         ):
             by_type[image["type"]] = image["url"]
-    for kind in ("OfferImageWide", "DieselStoreFrontWide", "Thumbnail", "OfferImageTall", "DieselStoreFrontTall"):
+    for kind in ("OfferImageWide", "DieselStoreFrontWide"):
         if kind in by_type:
             return by_type[kind]
-    return next(iter(by_type.values()), "")
+    return ""
 
 
-def parse_epic(game, now):
+def parse_epic(game, now, country="IN"):
     if not isinstance(game, dict) or game.get("offerType") not in ("BASE_GAME", "EDITION", "OTHERS"):
         return None
     title = game.get("title")
@@ -527,43 +663,70 @@ def parse_epic(game, now):
         return None
     if type(original) is int and original < 0:
         return None
-    in_indian_rupees = total.get("currencyCode") == "INR"
+    code, formatter = ("INR", format_inr) if country == "IN" else ("USD", format_usd)
     currency = total.get("currencyInfo")
     decimals = currency.get("decimals", 2) if isinstance(currency, dict) else 2
-    original_price = ""
-    if in_indian_rupees and type(original) is int and original > 0 and type(decimals) is int and 0 <= decimals <= 3:
-        original_price = format_inr(original, decimals)
+    regional_price = None
+    if total.get("currencyCode") == code and discounted == 0:
+        original_price = ""
+        if type(original) is int and original > 0 and type(decimals) is int and 0 <= decimals <= 3:
+            original_price = formatter(original, decimals)
+        regional_price = RegionalPrice(formatter(0), original_price, ends=window[1])
     offer_id = hashlib.sha256(json.dumps([namespace, offer]).encode()).hexdigest()[:32]
     return Giveaway(
         offer_id, title, "https://store.epicgames.com/en-US/p/" + slug, *window,
-        original=original_price, free="Free to keep (₹0)" if in_indian_rupees else "Free to keep",
-        image=epic_image(game),
+        price=regional_price, image=epic_image(game),
     )
 
 
-def scan_epic():
-    params = urlencode({"locale": "en-US", "country": "IN", "allowCountries": "IN"})
-    result = request_json(EPIC_PROMOTIONS + "?" + params, endpoint="Epic Games promotions")
+def epic_offers(country):
+    params = urlencode({"locale": "en-US", "country": country, "allowCountries": country})
+    result = request_json(EPIC_PROMOTIONS + "?" + params, endpoint=f"Epic Games {country} promotions")
     entries = result
     for key in ("data", "Catalog", "searchStore", "elements"):
         entries = entries.get(key) if isinstance(entries, dict) else None
     if not isinstance(entries, list) or result.get("errors"):
-        raise ScanError("Epic Games promotions: expected a catalog of offers.")
+        raise ScanError(f"Epic Games {country} promotions: expected a catalog of offers.")
     now = int(time.time())
     giveaways = {}
     ids = set()
     for entry in entries:
-        offer = parse_epic(entry, now)
-        if offer and offer.offer_id not in ids and offer.url not in giveaways:
+        offer = parse_epic(entry, now, country)
+        if not offer:
+            continue
+        key = offer.url if country == "IN" else offer.offer_id
+        if offer.offer_id not in ids and key not in giveaways:
             ids.add(offer.offer_id)
-            giveaways[offer.url] = offer
-    print(f"Epic Games: {len(giveaways)} active free-to-keep giveaways from {len(entries)} catalog entries.")
+            giveaways[key] = offer
+    print(f"Epic Games {country}: {len(giveaways)} active free-to-keep giveaways from {len(entries)} catalog entries.")
     return sorted(giveaways.values(), key=lambda offer: (offer.ends, offer.title))
 
 
-def select_deals(deals, threshold, seen, maximum):
+def scan_epic():
+    return epic_offers("IN")
+
+
+def with_epic_us_prices(offers):
+    if not offers:
+        return offers
+    try:
+        us_prices = {offer.offer_id: offer.price for offer in epic_offers("US")}
+    except ScanError as error:
+        print(f"Epic Games US prices unavailable. {error}")
+        return offers
+    return [replace(offer, us_price=us_prices.get(offer.offer_id)) for offer in offers]
+
+
+def select_deals(deals, threshold, seen, maximum, min_rating=DEFAULT_MIN_RATING):
     return sorted(
-        (deal for deal in deals if (threshold is None or deal.discount >= threshold) and deal.key not in seen),
+        (
+            deal for deal in deals
+            if (threshold is None or deal.discount >= threshold)
+            and (min_rating == 0 or (
+                deal.reviews is not None and deal.reviews.score is not None and deal.reviews.score >= min_rating
+            ))
+            and deal.key not in seen
+        ),
         key=lambda deal: (-deal.discount, deal.cents, deal.app),
     )[:maximum]
 
@@ -595,6 +758,7 @@ def worker_client():
 def load_settings(internal, require_epic=True):
     config = internal("config")
     steam = {key: config.get(key) for key in ("channel", "discount", "enabled", "max_posts")}
+    steam["min_rating"] = config.get("min_rating", DEFAULT_MIN_RATING)
     epic = config.get("epic")
 
     def valid(settings):
@@ -608,6 +772,8 @@ def load_settings(internal, require_epic=True):
         type(steam["max_posts"]) is not int or not 1 <= steam["max_posts"] <= 10
     ):
         raise ScanError("Worker /internal/config: JSON did not contain valid Steam settings.")
+    if type(steam["min_rating"]) is not int or steam["min_rating"] not in MIN_RATINGS:
+        raise ScanError("Worker /internal/config: invalid Steam minimum review rating.")
     if (require_epic or epic is not None) and not valid(epic):
         raise ScanError("Worker /internal/config: Epic settings missing or invalid; apply D1 migrations and deploy the updated Worker.")
     return {"steam": steam, "epic": epic}
@@ -664,18 +830,28 @@ def scan_platform(platform, settings, internal, token, dry_run):
     offers = scan_steam() if platform == "steam" else scan_epic()
     seen = offer_state(internal, platform, offers, observe=not dry_run) if internal else set()
     if platform == "steam":
-        selected = select_deals(offers, settings["discount"], seen, len(offers))
+        selected = select_deals(offers, settings["discount"], seen, len(offers), settings["min_rating"])
         maximum = settings["max_posts"]
     else:
         selected = [offer for offer in offers if offer.key not in seen]
         maximum = len(selected)
 
     if dry_run:
-        print(f"{label}: {len(selected[:maximum])} eligible new offers in dry-run mode.")
-        for offer in selected[:maximum]:
+        preview = selected[:maximum]
+        if platform == "steam":
+            preview = with_steam_us_prices(preview)
+        else:
+            preview = with_epic_us_prices(preview)
+        print(f"{label}: {len(preview)} eligible new offers in dry-run mode.")
+        for offer in preview:
             value = f"-{offer.discount}% | {offer.original} → {offer.final}" if platform == "steam" else (
                 datetime.fromtimestamp(offer.ends, timezone.utc).strftime("free to keep until %Y-%m-%d %H:%M UTC")
             )
+            if platform == "steam":
+                summary = offer.reviews.display() if offer.reviews else ""
+                value += " | Steam reviews: " + (summary or "unavailable")
+            prices = offer.embed()["fields"][:2]
+            value += "".join(f" | {price['name']}: {price['value'].replace('**', '').replace('~~', '')}" for price in prices)
             print(f"{label} dry run | {offer.title[:256]} | {value}")
         return
     if not selected:
@@ -685,11 +861,17 @@ def scan_platform(platform, settings, internal, token, dry_run):
         print(f"{label}: settings changed during scanning. Skipping this batch.")
         return
     posted = 0
-    for offer in selected:
-        if offer.ends > time.time() and post_offer(internal, platform, offer, settings["channel"], token):
-            posted += 1
-        if posted >= maximum:
-            break
+    offset = 0
+    while offset < len(selected) and posted < maximum:
+        batch = selected[offset:offset + maximum - posted]
+        offset += len(batch)
+        if platform == "steam":
+            batch = with_steam_us_prices(batch)
+        else:
+            batch = with_epic_us_prices(batch)
+        for offer in batch:
+            if offer.ends > time.time() and post_offer(internal, platform, offer, settings["channel"], token):
+                posted += 1
     print(f"{label}: posted {posted} of {len(selected)} new eligible offers.")
 
 
@@ -699,7 +881,7 @@ def run(dry_run=False, use_worker=False, discount=None):
     if internal:
         settings = load_settings(internal)
     else:
-        settings = {"steam": {"discount": None, "max_posts": 10}, "epic": {}}
+        settings = {"steam": {"discount": None, "max_posts": 10, "min_rating": DEFAULT_MIN_RATING}, "epic": {}}
     if discount is not None:
         settings["steam"]["discount"] = discount
 

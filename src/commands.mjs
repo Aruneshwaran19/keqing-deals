@@ -7,6 +7,13 @@ const toggle = sub("toggle", "Enable or pause automatic announcements", [
 ]);
 const status = sub("status", "Show current settings");
 const test = sub("test", "Send a sample to the configured channel");
+export const steamRatings = new Map([
+  [0, "Any"],
+  [6, "Mostly Positive"],
+  [7, "Positive"],
+  [8, "Very Positive"],
+  [9, "Overwhelmingly Positive"],
+]);
 
 export const commands = [
   {
@@ -17,6 +24,12 @@ export const commands = [
       channel,
       sub("discount", "Set the minimum percentage off", [
         { type: 4, name: "percent", description: "Minimum discount (1–100)", required: true, min_value: 1, max_value: 100 },
+      ]),
+      sub("rating", "Set the minimum overall Steam review rating", [
+        {
+          type: 4, name: "minimum", description: "Minimum review rating", required: true,
+          choices: Array.from(steamRatings, ([value, name]) => ({ name, value })),
+        },
       ]),
       sub("limit", "Set the maximum deal posts per scan", [
         { type: 4, name: "count", description: "Maximum deals (1–10)", required: true, min_value: 1, max_value: 10 },

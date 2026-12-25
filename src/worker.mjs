@@ -1,4 +1,5 @@
-import { discord } from "./discord.mjs";
+import { discord, discordError } from "./discord.mjs";
+import { steamRatings } from "./commands.mjs";
 import { epicSettings, json, readBytes, scanApi, steamSettings } from "./scan-api.mjs";
 
 const encoder = new TextEncoder();
@@ -7,6 +8,8 @@ const hex = value => Uint8Array.from(value.match(/../g), part => parseInt(part, 
 const snowflake = /^\d{17,20}$/;
 const manageGuild = 32n;
 const administrator = 8n;
+// Reserve time for the response to reach Discord within its three-second deadline.
+const testResponseBudget = 2300;
 
 export async function verified(request, body, publicKey, now = Date.now()) {
   const signature = request.headers.get("X-Signature-Ed25519") ?? "";
@@ -30,7 +33,31 @@ const platforms = {
   deals: { name: "Steam", table: "settings", settings: steamSettings, color: 0x1b9bf0 },
   epic: { name: "Epic Games", table: "epic_settings", settings: epicSettings, color: 0x673ab7 },
 };
-const field = (name, value) => ({ name, value, inline: true });
+function testEmbed(platform) {
+  const steam = platform === platforms.deals;
+  const url = steam
+    ? "https://store.steampowered.com/app/1091500/"
+    : "https://store.epicgames.com/en-US/p/sea-of-stars-sunset-edition-c9cf97";
+  const fields = [
+    { name: "India (INR)", value: steam ? "~~₹1,000~~ → **₹200** (80% off)" : "~~₹1,000~~ → **₹0**", inline: true },
+    { name: "United States (USD)", value: steam ? "~~$49.99~~ → **$14.99** (70% off)" : "~~$34.99~~ → **$0**", inline: true },
+  ];
+  if (steam) fields.push({ name: "Steam reviews", value: "Very Positive · 89% positive · 12,345 reviews", inline: false });
+  fields.push(
+    { name: "Offer ends", value: "Sample only", inline: false },
+    { name: "Official store", value: `[View on ${steam ? "Steam" : "Epic Games Store"}](${url})`, inline: false },
+  );
+  return {
+    title: steam ? "[Test] Cyberpunk 2077" : "[Test] Sea of Stars: Sunset Edition",
+    url,
+    color: platform.color,
+    description: steam ? "**-80%**" : "**FREE TO KEEP**",
+    fields,
+    image: { url: steam
+      ? "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1091500/a757b56d2078be8b09a04e2ad531f1fefafaa129/capsule_616x353.jpg"
+      : "https://cdn1.epicgames.com/spt-assets/97b217e3fcfc497b8b465e415e100e91/sea-of-stars-sunset-edition-e1dt5.jpg" },
+  };
+}
 
 function status(platform, settings) {
   const lines = [
@@ -40,37 +67,71 @@ function status(platform, settings) {
     "Region: India",
   ];
   if (platform === platforms.deals) {
-    lines.push("Minimum discount: " + settings.discount + "%", "Maximum posts: " + settings.max_posts + " per scan");
+    const rating = steamRatings.get(settings.min_rating);
+    lines.push(
+      "Minimum discount: " + settings.discount + "%",
+      "Minimum review rating: " + rating + (settings.min_rating ? " and above" : ""),
+      "Maximum posts: " + settings.max_posts + " per scan",
+    );
   }
   return lines.join("\n");
 }
 
-async function testMessage(env, interaction, channel, platform) {
-  let content;
+async function sendTest(env, channel, platform, signal, deadline) {
   try {
     const response = await discord("POST", "/channels/" + channel + "/messages", {
       allowed_mentions: { parse: [] },
-      embeds: [{
-        title: platform.name + " announcement test",
-        description: "Keqing Deals sent this sample to your configured channel.",
-        color: platform.color,
-        fields: platform === platforms.deals
-          ? [field("Discount", "-80%"), field("Original price", "₹1,000"), field("Sale price", "₹200")]
-          : [field("Original price", "₹1,000"), field("Price", "Free to keep (₹0)")],
-      }],
-    }, env.DISCORD_BOT_TOKEN);
-    if (response.ok) content = "Test announcement sent to <#" + channel + ">.";
-    else if (response.status === 429) content = "Discord rate limited the test. Try again later.";
-    else content = "Test failed (Discord HTTP " + response.status + "). Check the bot's channel permissions.";
+      embeds: [testEmbed(platform)],
+    }, env.DISCORD_BOT_TOKEN, { signal, deadline });
+    if (response.ok) return reply("Test announcement sent to <#" + channel + ">.");
+
+    const details = await discordError(response);
+    if (!signal.aborted) console.error("Discord test message rejected", { store: platform.name, ...details });
+    if (details.status >= 300 && details.status < 400) {
+      return reply("Discord returned an unexpected redirect. Check the Worker logs.");
+    }
+    if (details.status === 429) return reply("Discord rate limited the test. Try again later.");
+    if (details.code === 50035 || details.status === 400) {
+      return reply("Discord rejected the test announcement payload. Check the Worker logs for validation details.");
+    }
+    if (details.status === 403 || details.status === 404) {
+      return reply("Discord could not send to the configured channel. Check the channel and the bot's View Channel, Send Messages, and Embed Links permissions.");
+    }
+    return reply("Discord rejected the test announcement (HTTP " + details.status + "). Check the Worker logs.");
   } catch {
-    content = "The Discord request could not be completed.";
+    if (!signal.aborted) console.error("Discord test message transport failed", { store: platform.name });
+    return reply("The Discord request could not be confirmed. Check the configured channel before retrying.");
   }
-  const path = "/webhooks/" + interaction.application_id + "/" + interaction.token + "/messages/@original";
-  const response = await discord("PATCH", path, { content, allowed_mentions: { parse: [] } });
-  if (!response.ok) console.error("Discord test reply failed", response.status);
 }
 
-async function handleCommand(interaction, env, ctx) {
+async function testCommand(env, platform, command, deadline) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let timer;
+  const expired = new Promise(resolve => {
+    timer = setTimeout(() => {
+      console.error("Discord test response deadline exceeded", { store: platform.name });
+      resolve(reply("The test did not finish in time. Check the configured channel before retrying."));
+      controller.abort();
+    }, Math.max(0, deadline - Date.now()));
+  });
+  try {
+    const send = async () => {
+      const settings = await platform.settings(env);
+      if (!snowflake.test(settings?.channel ?? "")) {
+        return reply("Set a channel first with /" + command + " channel.");
+      }
+      if (!env.DISCORD_BOT_TOKEN) return reply("The Discord bot token is missing from the Worker configuration.");
+      if (signal.aborted || Date.now() >= deadline) return expired;
+      return sendTest(env, settings.channel, platform, signal, deadline);
+    };
+    return await Promise.race([expired, send()]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleCommand(interaction, env, deadline) {
   if (!env.GUILD_ID || interaction.guild_id !== env.GUILD_ID) {
     return reply("This bot is configured for a different test server.");
   }
@@ -91,6 +152,11 @@ async function handleCommand(interaction, env, ctx) {
       if (command !== "deals") return reply("Unknown subcommand.");
       if (!Number.isInteger(value) || value < 1 || value > 100) return reply("Enter a discount from 1 to 100.");
       await set("discount", value);
+      break;
+    case "rating":
+      if (command !== "deals") return reply("Unknown subcommand.");
+      if (!steamRatings.has(value)) return reply("Choose a minimum rating from the list.");
+      await set("min_rating", value);
       break;
     case "limit":
       if (command !== "deals") return reply("Unknown subcommand.");
@@ -115,20 +181,8 @@ async function handleCommand(interaction, env, ctx) {
       break;
     case "status":
       break;
-    case "test": {
-      const settings = await platform.settings(env);
-      if (!snowflake.test(settings?.channel ?? "")) {
-        return reply("Set a channel first with /" + command + " channel.");
-      }
-      if (!env.DISCORD_BOT_TOKEN || !snowflake.test(interaction.application_id ?? "")
-          || !/^[\w.-]{1,512}$/.test(interaction.token ?? "")) {
-        return reply("The Discord test request could not be prepared.");
-      }
-      ctx.waitUntil(testMessage(env, interaction, settings.channel, platform).catch(() => {
-        console.error("Discord test reply could not be completed.");
-      }));
-      return json({ type: 5, data: { flags: 64 } });
-    }
+    case "test":
+      return testCommand(env, platform, command, deadline);
     default:
       return reply("Unknown subcommand.");
   }
@@ -137,7 +191,8 @@ async function handleCommand(interaction, env, ctx) {
 }
 
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env) {
+    const deadline = Date.now() + testResponseBudget;
     const path = new URL(request.url).pathname;
     if (path.startsWith("/internal/") || path === "/internal") return scanApi(request, path, env);
     if (path !== "/interactions") return json({ error: "not_found" }, 404);
@@ -157,7 +212,7 @@ export default {
     if (interaction?.type === 1) return json({ type: 1 });
     if (interaction?.type !== 2) return reply("Unsupported interaction.");
     try {
-      return await handleCommand(interaction, env, ctx);
+      return await handleCommand(interaction, env, deadline);
     } catch {
       return reply("Could not read or update settings. Check the Worker D1 binding and migrations.");
     }

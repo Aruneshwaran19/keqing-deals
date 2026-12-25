@@ -1,6 +1,6 @@
 # Keqing Deals
 
-Keqing Deals announces Indian Steam discounts and Epic Games Store free-to-keep giveaways in your Discord test server. Steam and Epic can use different channels and can be paused independently.
+Keqing Deals announces Steam discounts and Epic Games Store free-to-keep giveaways in your Discord test server. Offers are selected for India, with verified Indian and US prices shown together. Steam and Epic can use different channels and can be paused independently.
 
 Discord slash commands run on a Cloudflare Worker. Cloudflare D1 stores configuration and announcement history. A single GitHub Actions job checks the two storefronts every 30 minutes. The bot uses Discord HTTP APIs, so it can appear offline while its commands still work. The project uses no always-on process or package dependencies.
 
@@ -15,7 +15,7 @@ npx wrangler deploy
 node --env-file=.env scripts/register.mjs
 ```
 
-The first migration adopts the original Steam tables. The second adds Epic settings and platform-specific announcement records. Existing Steam configuration and legacy history stay in D1. Both SQL files are safe to rerun, and Wrangler records which ones have applied. Epic starts paused. Use `migrations/` for future changes. The original `schema.sql` remains available as a legacy baseline.
+The migrations adopt the original Steam tables, add Epic and announcement records, and add the Steam review setting. Existing Steam settings and history stay in D1. The review migration defaults existing installations to Positive and above. Run migrations through Wrangler so it tracks which have applied. Epic starts paused. The original `schema.sql` remains available as a legacy baseline.
 
 Registration uses the existing `DISCORD_APP_ID`, `DISCORD_BOT_TOKEN`, and `GUILD_ID` from the ignored `.env` file. It replaces the application's command list in that guild, including the existing `/deals` commands. The Discord Developer Portal interactions endpoint stays at the Worker origin plus `/interactions`. The Discord app's display name can be set to **Keqing Deals** in the Developer Portal.
 
@@ -52,6 +52,7 @@ Manage Server or Administrator permission is required. The Worker checks both th
 |---|---|
 | `/deals channel target:#steam-deals` | Set the Steam channel |
 | `/deals discount percent:80` | Set Steam’s minimum discount from 1% to 100% |
+| `/deals rating minimum:Positive` | Set the minimum overall Steam rating. Choices are Any, Mostly Positive, Positive, Very Positive, and Overwhelmingly Positive. |
 | `/deals limit count:5` | Set Steam’s maximum posts per scan from 1 to 10 |
 | `/deals toggle enabled:true` or `enabled:false` | Enable or pause Steam |
 | `/deals status` | Show Steam settings |
@@ -64,7 +65,7 @@ Manage Server or Administrator permission is required. The Worker checks both th
 ## Test both stores in Discord
 
 1. Configure both channels with `/deals channel` and `/epic channel`. Check that the bot can view each channel, send messages, and embed links.
-2. Run `/deals test` and `/epic test`. Confirm that each sample arrives in its own channel and that `/deals status` and `/epic status` report the intended settings. Test commands work while scans are paused.
+2. Run `/deals test` and `/epic test`. Confirm that each labelled sample arrives in its own channel with side-by-side prices and wide artwork. The test embeds use example pricing and a sample expiry label. Check `/deals status` and `/epic status` for the configured settings. Test commands work while scans are paused.
 3. In GitHub, open **Actions → Keqing Deals → Run workflow**. Leave **dry_run** checked. The job checks both public feeds against the configured filters and saved history, even while either platform is paused. It sends zero messages and makes zero announcement writes.
 4. Set `/deals limit count:1` for the first live test. If the dry run found no Steam matches, adjust `/deals discount` and check again. Enable the stores you want to test with `/deals toggle enabled:true` and `/epic toggle enabled:true`.
 5. Run the workflow with **dry_run** unchecked. Verify any new qualifying Steam deal and Epic giveaway in their respective channels. An Epic scan can finish successfully with zero posts when there is no new claimable game.
@@ -105,7 +106,7 @@ For a public-store check that needs no secrets:
 python scripts/scan.py --dry-run --discount 50
 ```
 
-Add `--use-worker` to a dry run to apply the guild’s settings and read-only history. The `--discount` override applies only to that dry run. Supply the Worker origin and scan secret explicitly in the process environment when using `--use-worker`.
+Add `--use-worker` to a dry run to apply the guild’s settings and read-only history. Standalone dry runs use Positive and above. Both modes log the review classification, positive percentage, and review count when Steam supplies them. The `--discount` override applies only to that dry run. Supply the Worker origin and scan secret explicitly in the process environment when using `--use-worker`.
 
 ## Automated checks
 
@@ -122,7 +123,10 @@ The unit tests use in-memory SQLite and mocked HTTP and run without credentials.
 ## Store and delivery behavior
 
 - Steam scans up to five pages of 50 game search results to bound API calls and job duration. It verifies the current Indian purchase price and sale expiry in Steam’s store data, skips unavailable or unverified prices, and applies the server’s configured threshold. Observed extensions stay attached to the current sale. A later dated sale can post again, including at the same price. Recent matching legacy records are associated with the first dated sale observed during rollout.
-- Epic uses the India-filtered store promotion feed. It checks active promotion dates and restricts announcements to full games in the giveaway catalog. Revealed mystery offers can post as soon as the feed has a usable product link. Original INR price and artwork appear when the feed supplies usable values. The giveaway start time distinguishes repeat giveaways for the same offer.
+- Steam includes its overall review summary in the same batched request as sale details. Both the discount and review thresholds apply before the per-scan post limit. The rating filter uses Steam’s own overall classification and excludes unclassified games. Choose **Any** to include games regardless of review rating or availability. Steam embeds show the overall review details the store supplies.
+- Epic uses the India-filtered store promotion feed. It checks active promotion dates and restricts announcements to full games in the giveaway catalog. Revealed mystery offers can post as soon as the feed has a usable product link. The giveaway start time distinguishes repeat giveaways for the same offer.
+- Steam looks up US prices in batches for eligible new announcements after applying the Indian filters and checking history. It compares the same purchase package across regions. Epic checks the US feed only when an eligible Indian giveaway can post or appear in a dry run, and matches the active catalog offer across regions. Prices use each store’s regional feed. Missing or mismatched regional data displays as **Unavailable**. Epic shows an original price when the feed reports a positive list price in that region.
+- Both stores use the same embed layout with a clickable title, a discount or free-to-keep label, side-by-side prices, the official offer deadline and live countdown, a store link, and landscape artwork when available. Steam adds its review summary. The deadline comes from the Indian offer, and a separate US deadline appears when the verified US offer expires at a different time.
 - Store feeds are subject to change. Steam coverage is bounded by the page budget and availability of dated regional purchase data. A sale extension that first appears after its previously reported expiry can look like a new sale. Providers’ timestamps determine giveaway expiry, and Discord displays them in the reader’s local time zone.
 - The scanner reserves an offer in D1 before sending, and Discord also receives a message nonce. A definite Discord rejection releases the reservation. A timeout, cancellation, or ambiguous response can leave the current offer reserved to avoid a duplicate. Changes to settings take effect on the next scan or before a fetched batch sends, depending on when they arrive.
 - The current deployment uses one guild and one D1 database. A future guild should have its own configuration and history.
