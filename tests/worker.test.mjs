@@ -231,9 +231,10 @@ test("both test commands send their embed and return a final ephemeral confirmat
   const epic = calls[2].body.embeds[0];
   assert.notEqual(steam.color, epic.color);
   assert.equal(epic.description, "**FREE TO KEEP**");
-  assert.match(epic.fields[1].value, /\*\*\$0\*\*/);
-  assert.deepEqual(steam.fields.map(field => field.name).filter(name => name !== "Steam reviews"),
-    epic.fields.map(field => field.name));
+  assert.deepEqual(steam.fields.map(field => field.name),
+    ["India (INR)", "United States (USD)", "Steam reviews", "Offer ends", "Official store"]);
+  assert.deepEqual(epic.fields.map(field => field.name), ["Price", "Offer ends", "Official store"]);
+  assert.equal(epic.fields[0].value, "**FREE**");
   for (const embed of [steam, epic]) {
     assert.match(embed.title, /^\[Test\]/);
     assert.match(embed.image.url, /^https:\/\//);
@@ -379,9 +380,17 @@ test("Steam preview reads legacy history and live scans track sale extensions an
   assert.deepEqual(await offerCall(fixture, "offers/claim", "steam", expired), { claimed: false });
 });
 
-test("Epic reservations are atomic, recoverable, and scoped by giveaway start time", async t => {
+test("Epic reservations deduplicate overlapping sources and allow the next giveaway after expiry", async t => {
   const fixture = setup(t);
   const first = epicOffer();
+  const older = { ...first, start: first.start - 86400, end: first.start };
+  const priorKey = older.id + ":" + older.start;
+  fixture.sql.prepare(
+    "INSERT INTO offer_announcements(platform, offer_key, offer_id, expires_at, recorded_at) VALUES ('epic', ?, ?, ?, ?)",
+  ).run(priorKey, older.id, older.end, older.start);
+  const seen = async offer =>
+    (await internal(fixture, "offers/seen", { platform: "epic", offers: [offer], observe: false })).json();
+  assert.deepEqual(await seen(first), { seen: [] });
   const claims = await Promise.all(["a", "c"].map(c => offerCall(fixture, "offers/claim", "epic", first, c.repeat(32))));
   assert.equal(claims.filter(result => result.claimed).length, 1);
   const winner = claims[0].claimed ? "a".repeat(32) : "c".repeat(32);
@@ -391,10 +400,12 @@ test("Epic reservations are atomic, recoverable, and scoped by giveaway start ti
   assert.deepEqual(await offerCall(fixture, "offers/claim", "epic", first, loser), { claimed: false });
   await offerCall(fixture, "offers/release", "epic", first, winner);
   assert.deepEqual(await offerCall(fixture, "offers/claim", "epic", first, loser), { claimed: true });
-  const later = epicOffer(first.start - 86400);
-  assert.deepEqual(await offerCall(fixture, "offers/claim", "epic", later), { claimed: true });
+  const alternate = epicOffer(first.start - 300);
+  assert.deepEqual(await seen(alternate), { seen: [alternate.id + ":" + alternate.start] });
+  assert.deepEqual(await offerCall(fixture, "offers/claim", "epic", alternate), { claimed: false });
   assert.deepEqual(await offerCall(fixture, "offers/claim", "steam", steamOffer()), { claimed: true });
-  const dry = await internal(fixture, "offers/seen", { platform: "epic", offers: [first], observe: false });
-  assert.deepEqual(await dry.json(), { seen: [first.id + ":" + first.start] });
+  assert.deepEqual(await seen(first), { seen: [first.id + ":" + first.start] });
+  assert.equal(fixture.sql.prepare("SELECT expires_at FROM offer_announcements WHERE offer_key=?").get(priorKey).expires_at,
+    older.end);
   assert.equal(fixture.sql.prepare("SELECT count(*) AS n FROM offer_announcements").get().n, 3);
 });

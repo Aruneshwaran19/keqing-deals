@@ -23,6 +23,33 @@ from uuid import uuid4
 STEAM_SEARCH = "https://store.steampowered.com/search/results/"
 STEAM_ITEMS = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/"
 EPIC_PROMOTIONS = "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions"
+EPIC_CATALOG = "https://store.epicgames.com/graphql"
+EPIC_CATALOG_PAGE_SIZE = 50
+EPIC_CATALOG_MAX_PAGES = 8
+EPIC_CATALOG_QUERY = """
+query FreeBaseGames($country: String!, $start: Int!, $count: Int!) {
+  Catalog {
+    searchStore(country: $country, allowCountries: $country, locale: "en-US",
+      category: "games/edition/base", comingSoon: false, freeGame: true, onSale: true,
+      sortBy: "title", sortDir: "ASC", start: $start, count: $count) {
+      paging { total }
+      elements {
+        id namespace title offerType effectiveDate productSlug urlSlug
+        catalogNs { mappings(pageType: "productHome") { pageSlug } }
+        offerMappings { pageSlug pageType }
+        categories { path }
+        keyImages { type url }
+        price(country: $country) {
+          totalPrice { originalPrice discountPrice voucherDiscount currencyCode currencyInfo { decimals } }
+          lineOffers {
+            appliedRules { startDate endDate discountSetting { discountType discountPercentage } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
 DISCORD = "https://discord.com/api/v10"
 DEFAULT_MIN_RATING = 7  # Steam's overall score for Positive.
 MIN_RATINGS = {0, 6, 7, 8, 9}
@@ -77,7 +104,7 @@ class RegionalPrice:
         return f"{sale}**{self.current}**{discount}"
 
 
-def announcement(title, url, store, color, label, india, us, ends, image, reviews=""):
+def announcement(title, url, store, color, label, india, us, ends, image, reviews="", *, price_fields=None):
     def field(name, value, inline=False):
         return {"name": name, "value": value, "inline": inline}
 
@@ -85,7 +112,7 @@ def announcement(title, url, store, color, label, india, us, ends, image, review
         india is not None and us is not None and india.discount is not None
         and us.discount is not None and india.discount != us.discount
     )
-    fields = [
+    fields = price_fields if price_fields is not None else [
         field("India (INR)", india.display(different_discounts) if india else "Unavailable", True),
         field("United States (USD)", us.display(different_discounts) if us else "Unavailable", True),
     ]
@@ -554,9 +581,11 @@ class Giveaway:
         return {"id": self.offer_id, "start": self.starts, "end": self.ends}
 
     def embed(self):
+        original = self.price.original if self.price else ""
         return announcement(
             self.title, self.url, "Epic Games Store", 0x673AB7, "FREE TO KEEP",
             self.price, self.us_price, self.ends, self.image,
+            price_fields=[{"name": "Price", "value": (f"~~{original}~~ " if original else "") + "**FREE**", "inline": False}],
         )
 
 
@@ -571,12 +600,16 @@ def epic_timestamp(value):
     return 0
 
 
-def epic_window(game, now):
+def epic_window(game, now, catalog=False):
     promotions = game.get("promotions")
-    groups = promotions.get("promotionalOffers") if isinstance(promotions, dict) else None
+    if catalog:
+        price = game.get("price")
+        groups = price.get("lineOffers") if isinstance(price, dict) else None
+    else:
+        groups = promotions.get("promotionalOffers") if isinstance(promotions, dict) else None
     windows = []
     for group in groups if isinstance(groups, list) else []:
-        offers = group.get("promotionalOffers") if isinstance(group, dict) else None
+        offers = group.get("appliedRules" if catalog else "promotionalOffers") if isinstance(group, dict) else None
         for offer in offers if isinstance(offers, list) else []:
             setting = offer.get("discountSetting") if isinstance(offer, dict) else None
             if not isinstance(setting, dict) or setting.get("discountType") != "PERCENTAGE":
@@ -625,7 +658,7 @@ def epic_image(game):
     return ""
 
 
-def parse_epic(game, now, country="IN"):
+def parse_epic(game, now, country="IN", *, catalog=False):
     if not isinstance(game, dict) or game.get("offerType") not in ("BASE_GAME", "EDITION", "OTHERS"):
         return None
     title = game.get("title")
@@ -640,13 +673,18 @@ def parse_epic(game, now, country="IN"):
     } if isinstance(categories, list) else set()
     if not any(path == "games" or path.startswith("games/") for path in paths):
         return None
-    if not any(path == "freegames" or path.startswith("freegames/") for path in paths):
+    if catalog:
+        if game["offerType"] != "BASE_GAME" or "games/edition/base" not in paths:
+            return None
+        if epic_timestamp(game.get("effectiveDate")) > now:
+            return None
+    elif not any(path == "freegames" or path.startswith("freegames/") for path in paths):
         return None
     labels = {part for path in paths for part in re.split(r"[/_-]", path)}
     if labels & {"demo", "demos", "trial", "trials", "weekend", "addons", "dlc", "freegame", "freetoplay"}:
         return None
 
-    window = epic_window(game, now)
+    window = epic_window(game, now, catalog)
     slug = epic_slug(game)
     namespace, offer = game.get("namespace"), game.get("id")
     if not window or not slug or not all(isinstance(value, str) and value for value in (namespace, offer)):
@@ -659,11 +697,14 @@ def parse_epic(game, now, country="IN"):
     if discounted is not None and (type(discounted) is not int or discounted != 0):
         return None
     original = total.get("originalPrice")
+    code, formatter = ("INR", format_inr) if country == "IN" else ("USD", format_usd)
+    if catalog and (type(original) is not int or original <= 0 or discounted != 0
+                    or total.get("currencyCode") != code or total.get("voucherDiscount", 0) != 0):
+        return None
     if type(original) is int and original == 0 and "freegames/vaulted" not in paths:
         return None
     if type(original) is int and original < 0:
         return None
-    code, formatter = ("INR", format_inr) if country == "IN" else ("USD", format_usd)
     currency = total.get("currencyInfo")
     decimals = currency.get("decimals", 2) if isinstance(currency, dict) else 2
     regional_price = None
@@ -702,15 +743,78 @@ def epic_offers(country):
     return sorted(giveaways.values(), key=lambda offer: (offer.ends, offer.title))
 
 
+def epic_catalog_offers(country):
+    offers = []
+    now = int(time.time())
+    for page in range(EPIC_CATALOG_MAX_PAGES):
+        start = page * EPIC_CATALOG_PAGE_SIZE
+        params = urlencode({
+            "query": " ".join(EPIC_CATALOG_QUERY.split()),
+            "variables": json.dumps({"country": country, "start": start, "count": EPIC_CATALOG_PAGE_SIZE}),
+        })
+        endpoint = f"Epic Games {country} catalog page {page + 1}"
+        result = request_json(EPIC_CATALOG + "?" + params, endpoint=endpoint)
+        search = result
+        for key in ("data", "Catalog", "searchStore"):
+            search = search.get(key) if isinstance(search, dict) else None
+        entries = search.get("elements") if isinstance(search, dict) else None
+        paging = search.get("paging") if isinstance(search, dict) else None
+        total = paging.get("total") if isinstance(paging, dict) else None
+        if result.get("errors") or not isinstance(entries, list) or type(total) is not int or total < 0:
+            raise ScanError(f"{endpoint}: expected catalog offers and a result count.")
+        for entry in entries:
+            if offer := parse_epic(entry, now, country, catalog=True):
+                offers.append(offer)
+        if start + EPIC_CATALOG_PAGE_SIZE >= total:
+            break
+        if not entries:
+            raise ScanError(f"{endpoint}: empty page before the end of catalog results.")
+    else:
+        print(f"Epic Games {country}: catalog search reached its page limit.")
+    print(f"Epic Games {country}: {len(offers)} verified temporary free base-game offers from the catalog.")
+    return offers
+
+
+def discover_epic(country):
+    by_id = {}
+    succeeded = False
+    for source in (epic_offers, epic_catalog_offers):
+        try:
+            offers = source(country)
+        except ScanError as error:
+            print(f"Epic Games {country}: {error}")
+            continue
+        succeeded = True
+        for offer in offers:
+            existing = by_id.get(offer.offer_id)
+            if existing:
+                price = existing.price
+                if offer.price and offer.price.original and (not price or not price.original):
+                    price = replace(offer.price, ends=existing.ends)
+                by_id[offer.offer_id] = replace(existing, price=price, image=existing.image or offer.image)
+            else:
+                by_id[offer.offer_id] = offer
+    if not succeeded:
+        raise ScanError(f"Epic Games {country}: both discovery sources failed.")
+
+    offers = by_id.values()
+    if country == "IN":
+        by_url = {}
+        for offer in offers:
+            by_url.setdefault(offer.url, offer)
+        offers = by_url.values()
+    return sorted(offers, key=lambda offer: (offer.ends, offer.title))
+
+
 def scan_epic():
-    return epic_offers("IN")
+    return discover_epic("IN")
 
 
 def with_epic_us_prices(offers):
     if not offers:
         return offers
     try:
-        us_prices = {offer.offer_id: offer.price for offer in epic_offers("US")}
+        us_prices = {offer.offer_id: offer.price for offer in discover_epic("US")}
     except ScanError as error:
         print(f"Epic Games US prices unavailable. {error}")
         return offers
@@ -850,7 +954,12 @@ def scan_platform(platform, settings, internal, token, dry_run):
             if platform == "steam":
                 summary = offer.reviews.display() if offer.reviews else ""
                 value += " | Steam reviews: " + (summary or "unavailable")
-            prices = offer.embed()["fields"][:2]
+                prices = offer.embed()["fields"][:2]
+            else:
+                prices = [
+                    {"name": name, "value": price.display() if price else "Unavailable"}
+                    for name, price in (("India (INR)", offer.price), ("United States (USD)", offer.us_price))
+                ]
             value += "".join(f" | {price['name']}: {price['value'].replace('**', '').replace('~~', '')}" for price in prices)
             print(f"{label} dry run | {offer.title[:256]} | {value}")
         return

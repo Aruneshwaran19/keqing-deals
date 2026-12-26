@@ -310,16 +310,31 @@ def epic_game():
     }
 
 
+def epic_catalog_game():
+    game = epic_game()
+    rules = game.pop("promotions")["promotionalOffers"][0]["promotionalOffers"]
+    game["categories"] = [{"path": "games/edition/base"}]
+    game["price"]["totalPrice"]["originalPrice"] = 35900
+    game["price"]["lineOffers"] = [{"appliedRules": rules}]
+    return game
+
+
+def epic_search_response(entries, total=None):
+    search = {"elements": entries}
+    if total is not None:
+        search["paging"] = {"total": total}
+    return {"data": {"Catalog": {"searchStore": search}}}
+
+
 class EpicTests(unittest.TestCase):
     def test_claimable_game_and_embed(self):
         offer = scan.parse_epic(epic_game(), ACTIVE)
         self.assertEqual(offer.url, "https://store.epicgames.com/en-US/p/example-game")
         embed = offer.embed()
         self.assertEqual(embed["description"], "**FREE TO KEEP**")
-        self.assertEqual(embed["fields"][0]["value"], "~~₹1,299.50~~ → **₹0**")
-        self.assertEqual(embed["fields"][1]["value"], "Unavailable")
-        self.assertIn(f"<t:{offer.ends}:F>", embed["fields"][2]["value"])
-        self.assertIn(f"<t:{offer.ends}:R>", embed["fields"][2]["value"])
+        self.assertEqual(embed["fields"][0], {"name": "Price", "value": "~~₹1,299.50~~ **FREE**", "inline": False})
+        self.assertIn(f"<t:{offer.ends}:F>", embed["fields"][1]["value"])
+        self.assertIn(f"<t:{offer.ends}:R>", embed["fields"][1]["value"])
         self.assertNotIn("footer", embed)
         self.assertEqual(embed["image"]["url"], "https://cdn1.epicgames.com/example.jpg")
 
@@ -333,27 +348,30 @@ class EpicTests(unittest.TestCase):
         request.return_value = {"data": {"Catalog": {"searchStore": {"elements": [wrong_offer, us_game]}}}}
         with redirect_stdout(io.StringIO()):
             enriched, = scan.with_epic_us_prices([indian])
-        self.assertIn("country=US&allowCountries=US", request.call_args.args[0])
-        self.assertEqual(enriched.embed()["fields"][1]["value"], "~~$29.99~~ → **$0**")
+        self.assertIn("country=US&allowCountries=US", request.call_args_list[0].args[0])
+        self.assertEqual((enriched.us_price.original, enriched.us_price.current), ("$29.99", "$0"))
+        self.assertEqual(enriched.embed()["fields"][0]["value"], "~~₹1,299.50~~ **FREE**")
         self.assertEqual(enriched.key, indian.key)
         us_game["price"]["totalPrice"]["currencyCode"] = "EUR"
         with redirect_stdout(io.StringIO()):
             unavailable, = scan.with_epic_us_prices([indian])
-        self.assertEqual(unavailable.embed()["fields"][1]["value"], "Unavailable")
+        self.assertIsNone(unavailable.us_price)
         request.reset_mock()
         self.assertEqual(scan.with_epic_us_prices([]), [])
         request.assert_not_called()
 
-    def test_steam_and_epic_share_the_announcement_layout(self):
+    def test_steam_retains_dual_prices_and_epic_has_one_price_field(self):
         base, = parse_deals(row("123", 80, "₹1,000", "₹200"))
         steam = scan.confirm_steam(base, steam_item("123"), 1).embed()
         epic = scan.parse_epic(epic_game(), ACTIVE).embed()
         self.assertEqual(set(steam), set(epic))
         self.assertEqual((steam["color"], epic["color"]), (0x1B9BF0, 0x673AB7))
+        self.assertEqual([field["name"] for field in steam["fields"]],
+                         ["India (INR)", "United States (USD)", "Steam reviews", "Offer ends", "Official store"])
+        self.assertEqual([field["inline"] for field in steam["fields"]], [True, True, False, False, False])
+        self.assertEqual([field["name"] for field in epic["fields"]], ["Price", "Offer ends", "Official store"])
+        self.assertTrue(all(not field["inline"] for field in epic["fields"]))
         for embed in (steam, epic):
-            self.assertEqual([field["inline"] for field in embed["fields"]], [True, True] + [False] * (len(embed["fields"]) - 2))
-            self.assertEqual([field["name"] for field in embed["fields"] if field["name"] != "Steam reviews"],
-                             ["India (INR)", "United States (USD)", "Offer ends", "Official store"])
             self.assertIn(embed["url"], embed["fields"][-1]["value"])
             self.assertNotIn("thumbnail", embed)
 
@@ -387,6 +405,7 @@ class EpicTests(unittest.TestCase):
         game["keyImages"] = [{"type": "OfferImageWide", "url": "https://untrusted.test/image.png"}]
         offer = scan.parse_epic(game, ACTIVE)
         self.assertEqual(offer.price.original, "")
+        self.assertEqual(offer.embed()["fields"][0]["value"], "**FREE**")
         self.assertNotIn("image", offer.embed())
         self.assertIsNotNone(scan.parse_epic({**game, "price": None}, ACTIVE))
         self.assertIsNone(scan.parse_epic({**game, "productSlug": "[]", "urlSlug": "holidaysale-mysterygame1"}, ACTIVE))
@@ -401,10 +420,64 @@ class EpicTests(unittest.TestCase):
             offers = scan.scan_epic()
         self.assertEqual(len(offers), 2)
         self.assertNotEqual(offers[0].key, offers[1].key)
-        self.assertIn("country=IN&allowCountries=IN", request.call_args.args[0])
+        self.assertIn("country=IN&allowCountries=IN", request.call_args_list[0].args[0])
         request.return_value = {"errors": [{"message": "invalid"}]}
-        with self.assertRaisesRegex(scan.ScanError, "expected a catalog"):
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(scan.ScanError, "both discovery sources failed"):
             scan.scan_epic()
+
+    def test_catalog_requires_a_current_free_rule_paid_base_game_and_verified_price(self):
+        game = epic_catalog_game()
+        self.assertIsNone(scan.parse_epic(game, ACTIVE))
+        offer = scan.parse_epic(game, ACTIVE, catalog=True)
+        self.assertEqual(offer.embed()["fields"][0]["value"], "~~₹359~~ **FREE**")
+        self.assertIsNone(scan.parse_epic(game, scan.epic_timestamp(START) - 1, catalog=True))
+        self.assertIsNone(scan.parse_epic(game, scan.epic_timestamp(END), catalog=True))
+        for changes in (
+            {"offerType": "EDITION"}, {"offerType": "ADD_ON"}, {"offerType": "DEMO"}, {"offerType": "TRIAL"},
+            {"title": "Example Free Weekend"}, {"effectiveDate": END},
+            {"categories": game["categories"] + [{"path": "games/demo"}]},
+            {"categories": game["categories"] + [{"path": "addons/dlc"}]},
+            {"price": {**game["price"], "lineOffers": []}},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIsNone(scan.parse_epic({**game, **changes}, ACTIVE, catalog=True))
+        for field, value in (("originalPrice", 0), ("discountPrice", 100), ("currencyCode", "USD"), ("voucherDiscount", 35900)):
+            price = {**game["price"], "totalPrice": {**game["price"]["totalPrice"], field: value}}
+            self.assertIsNone(scan.parse_epic({**game, "price": price}, ACTIVE, catalog=True))
+
+    @patch("scripts.scan.time.time", return_value=ACTIVE)
+    @patch("scripts.scan.EPIC_CATALOG_PAGE_SIZE", 1)
+    @patch("scripts.scan.request_json")
+    def test_paginated_catalog_and_featured_feed_merge_without_duplicate(self, request, _time):
+        featured = epic_game()
+        featured["price"] = None
+        catalog = epic_catalog_game()
+        catalog["price"]["lineOffers"][0]["appliedRules"][0]["startDate"] = "2026-12-24T15:00:00Z"
+        second = {**catalog, "id": "catalog-only", "productSlug": "the-seven-enchantments-374db8",
+                  "title": "The Seven Enchantments"}
+        request.side_effect = [epic_search_response([featured]), epic_search_response([catalog], 2),
+                               epic_search_response([second], 2)]
+        with redirect_stdout(io.StringIO()):
+            first_offer, second_offer = scan.scan_epic()
+        self.assertEqual(second_offer.title, "The Seven Enchantments")
+        self.assertEqual(first_offer.key, scan.parse_epic(featured, ACTIVE).key)
+        self.assertEqual(first_offer.price.original, "₹359")
+        urls = [call.args[0] for call in request.call_args_list]
+        self.assertEqual(len(urls), 3)
+        for start, url in enumerate(urls[1:]):
+            query = parse_qs(urlsplit(url).query)
+            self.assertIn("freeGame: true, onSale: true", query["query"][0])
+            self.assertEqual(json.loads(query["variables"][0]), {"country": "IN", "start": start, "count": 1})
+
+    @patch("scripts.scan.time.time", return_value=ACTIVE)
+    @patch("scripts.scan.request_json")
+    def test_epic_sources_can_fail_independently(self, request, _time):
+        request.side_effect = [scan.ScanError("featured unavailable"), epic_search_response([epic_catalog_game()], 1)]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(len(scan.scan_epic()), 1)
+        request.side_effect = [epic_search_response([epic_game()]), scan.ScanError("catalog unavailable")]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(len(scan.scan_epic()), 1)
 
 
 class ScannerTests(unittest.TestCase):
@@ -413,7 +486,7 @@ class ScannerTests(unittest.TestCase):
     @patch("scripts.scan.scan_epic")
     @patch("scripts.scan.worker_client")
     @patch("scripts.scan.steam_items", return_value={})
-    @patch("scripts.scan.epic_offers", return_value=[])
+    @patch("scripts.scan.discover_epic", return_value=[])
     def test_dry_run_uses_read_only_history_even_when_paused(self, _us_epic, us_steam, client, epic, steam, post):
         internal = client.return_value
         internal.side_effect = lambda path, data=None: (

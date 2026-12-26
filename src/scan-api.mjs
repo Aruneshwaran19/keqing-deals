@@ -58,14 +58,14 @@ function parseOffer(platform, offer) {
   }
   if (platform === "epic" && hexId.test(offer.id) && Number.isSafeInteger(offer.start)
       && offer.start > 0 && offer.start < offer.end && offer.start <= unix()) {
-    return { id: offer.id, key: offer.id + ":" + offer.start, end: offer.end };
+    return { id: offer.id, key: offer.id + ":" + offer.start, start: offer.start, end: offer.end };
   }
   return null;
 }
 
 const incoming = `WITH incoming AS (
   SELECT value ->> '$.id' AS id, value ->> '$.key' AS key,
-         value ->> '$.end' AS end, value ->> '$.legacy' AS legacy
+         value ->> '$.start' AS start, value ->> '$.end' AS end, value ->> '$.legacy' AS legacy
   FROM json_each(?)
 )`;
 const matchesLegacy = `
@@ -73,6 +73,13 @@ const matchesLegacy = `
   AND NOT EXISTS (SELECT 1 FROM offer_announcements
                   WHERE platform='steam' AND offer_id=i.id)
 `;
+// Featured and catalog metadata can give the same promotion different start times.
+// Read the previously stored start out of its existing offer key.
+const overlapsEpic = `EXISTS (
+  SELECT 1 FROM offer_announcements
+  WHERE platform='epic' AND offer_id=i.id AND expires_at>i.start
+    AND CAST(substr(offer_key, instr(offer_key, ':') + 1) AS INTEGER)<i.end
+)`;
 
 async function seen(db, { platform, offers, observe }) {
   if (!["steam", "epic"].includes(platform) || typeof observe !== "boolean"
@@ -120,6 +127,8 @@ async function seen(db, { platform, offers, observe }) {
       query += " OR (" + matchesLegacy + ")";
       bindings.push(legacyCutoff(now));
     }
+  } else {
+    query += " OR " + overlapsEpic;
   }
   const select = db.prepare(query).bind(...bindings);
   const result = statements.length ? (await db.batch([...statements, select])).at(-1) : await select.all();
@@ -133,7 +142,7 @@ async function claim(db, { platform, offer, reservation }) {
   }
   const now = unix();
   if (parsed.end <= now) return json({ claimed: false });
-  const { id, key, end, legacy } = parsed;
+  const epicGuard = platform === "epic" ? " AND NOT " + overlapsEpic : "";
   // Insert the reservation before posting. A retry with the same token can recover
   // a successful insert even if the scanner did not see the original response.
   const row = await db.prepare(incoming + `
@@ -142,13 +151,13 @@ async function claim(db, { platform, offer, reservation }) {
     SELECT ?, i.key, i.id, i.end, ?, ? FROM incoming i
     WHERE NOT EXISTS (
       SELECT 1 FROM offer_announcements WHERE platform='steam' AND offer_id=i.id AND expires_at>?
-    ) AND NOT (` + matchesLegacy + `)
+    ) AND NOT (` + matchesLegacy + ")" + epicGuard + `
     ON CONFLICT(platform, offer_key) DO NOTHING
     RETURNING reservation
-  `).bind(JSON.stringify([{ id, key, end, legacy }]), platform, now, reservation, now, legacyCutoff(now)).first();
+  `).bind(JSON.stringify([parsed]), platform, now, reservation, now, legacyCutoff(now)).first();
   const existing = row ?? await db.prepare(
     "SELECT reservation FROM offer_announcements WHERE platform=? AND offer_key=?",
-  ).bind(platform, key).first();
+  ).bind(platform, parsed.key).first();
   return json({ claimed: existing?.reservation === reservation });
 }
 

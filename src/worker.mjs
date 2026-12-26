@@ -38,10 +38,10 @@ function testEmbed(platform) {
   const url = steam
     ? "https://store.steampowered.com/app/1091500/"
     : "https://store.epicgames.com/en-US/p/sea-of-stars-sunset-edition-c9cf97";
-  const fields = [
-    { name: "India (INR)", value: steam ? "~~₹1,000~~ → **₹200** (80% off)" : "~~₹1,000~~ → **₹0**", inline: true },
-    { name: "United States (USD)", value: steam ? "~~$49.99~~ → **$14.99** (70% off)" : "~~$34.99~~ → **$0**", inline: true },
-  ];
+  const fields = steam ? [
+    { name: "India (INR)", value: "~~₹1,000~~ → **₹200** (80% off)", inline: true },
+    { name: "United States (USD)", value: "~~$49.99~~ → **$14.99** (70% off)", inline: true },
+  ] : [{ name: "Price", value: "**FREE**", inline: false }];
   if (steam) fields.push({ name: "Steam reviews", value: "Very Positive · 89% positive · 12,345 reviews", inline: false });
   fields.push(
     { name: "Offer ends", value: "Sample only", inline: false },
